@@ -178,11 +178,11 @@ const FEATURED_SERVERS: OnlineLibraryServer[] = [
     port: 25565,
     version: "1.20.1",
     category: "survival",
-    requiresMicrosoft: false,
+    requiresMicrosoft: true,
     hasMods: false,
-    allowPirate: true,
+    allowPirate: false,
     description: "Servidor de Prison número 1 do mundo. Mineração, parkour e economia ativa.",
-    tags: ["Prison", "Parkour", "Economia", "Pirata"],
+    tags: ["Prison", "Parkour", "Economia", "Original"],
     source: "featured",
   },
   {
@@ -206,11 +206,11 @@ const FEATURED_SERVERS: OnlineLibraryServer[] = [
     port: 25565,
     version: "1.16.5",
     category: "modded",
-    requiresMicrosoft: false,
+    requiresMicrosoft: true,
     hasMods: true,
-    allowPirate: true,
+    allowPirate: false,
     description: "Servidor modded com Pixelmon Reforged, Pokémons, batalhas e torneios.",
-    tags: ["Modded", "Pixelmon", "Mods", "Pirata"],
+    tags: ["Modded", "Pixelmon", "Mods", "Original"],
     source: "featured",
   },
 ];
@@ -244,6 +244,11 @@ export async function fetchServerLibrary(): Promise<OnlineLibraryServer[]> {
             const validCategories = ["pvp", "survival", "minigames", "anarchy", "rpg", "modded"] as const;
             const rawCat = typeof tags[0] === "string" ? tags[0].toLowerCase() : "";
             const category = (validCategories.find((c) => c === rawCat) ?? "survival") as OnlineLibraryServer["category"];
+            const isCracked =
+              Boolean(item.cracked) ||
+              tags.some((t) => /cracked|pirata|offline/i.test(t));
+            const requiresMicrosoft = !isCracked;
+            const allowPirate = isCracked;
 
             resultList.push({
               id: `public-${idx}-${host}`,
@@ -252,9 +257,9 @@ export async function fetchServerLibrary(): Promise<OnlineLibraryServer[]> {
               port: Number(item.port) || 25565,
               version: String(item.version || "1.20.1"),
               category,
-              requiresMicrosoft: false,
+              requiresMicrosoft,
               hasMods: Boolean(item.modded),
-              allowPirate: true,
+              allowPirate,
               description: String(item.description || item.motd || `Servidor Minecraft online (${host})`),
               tags,
               playersOnline: typeof item.players === "object" && item.players && "online" in item.players ? Number((item.players as { online: number }).online) : typeof item.onlinePlayers === "number" ? item.onlinePlayers : undefined,

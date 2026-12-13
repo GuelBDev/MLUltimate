@@ -168,6 +168,7 @@ export type CreateInstanceInput = {
   ramMb: number;
   javaPath?: string;
   iconPath?: string;
+  gameDir?: string;
   contentManagementEnabled?: boolean;
 };
 

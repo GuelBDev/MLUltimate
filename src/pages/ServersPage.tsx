@@ -213,11 +213,11 @@ const fallbackCatalog: LibraryServer[] = [
     host: "purpleprison.net",
     version: "1.20.1",
     category: "survival",
-    requiresMicrosoft: false,
+    requiresMicrosoft: true,
     hasMods: false,
-    allowPirate: true,
+    allowPirate: false,
     description: "Servidor de Prison número 1 do mundo. Mineração, parkour e economia ativa.",
-    tags: ["Prison", "Parkour", "Economia", "Pirata"],
+    tags: ["Prison", "Parkour", "Economia", "Original"],
   },
   {
     id: "hoplite",
@@ -237,11 +237,11 @@ const fallbackCatalog: LibraryServer[] = [
     host: "hub.mc-complex.com",
     version: "1.16.5",
     category: "modded",
-    requiresMicrosoft: false,
+    requiresMicrosoft: true,
     hasMods: true,
-    allowPirate: true,
+    allowPirate: false,
     description: "Servidor modded com Pixelmon Reforged, Pokémons, batalhas e torneios.",
-    tags: ["Modded", "Pixelmon", "Mods", "Pirata"],
+    tags: ["Modded", "Pixelmon", "Mods", "Original"],
   },
 ];
 
@@ -527,17 +527,19 @@ export const ServersPage = () => {
     preferredInstanceId?: string;
     version?: string;
   }) => {
-    if (server.requiresMicrosoft && !hasMicrosoftAccount) {
-      alert(`${server.name} exige uma conta Microsoft licenciada. Conecte-se com sua conta Microsoft no menu Avatar.`);
+    const catalogEntry =
+      onlineCatalog.find((c) => c.host.toLowerCase() === server.host.toLowerCase()) ||
+      fallbackCatalog.find((c) => c.host.toLowerCase() === server.host.toLowerCase());
+    const isOriginalOnly = server.requiresMicrosoft ?? catalogEntry?.requiresMicrosoft ?? false;
+
+    if (isOriginalOnly && !hasMicrosoftAccount) {
+      alert(`${server.name} é um servidor Original (online-mode=true) e exige uma conta Microsoft licenciada pela Mojang. Conecte-se com sua conta Microsoft no menu de Avatar para jogar nele.`);
       return;
     }
 
     const targetInstanceId = getSelectedInstanceForServer(server);
 
     if (!targetInstanceId || targetInstanceId === "__create_new__") {
-      const catalogEntry =
-        onlineCatalog.find((c) => c.host.toLowerCase() === server.host.toLowerCase()) ||
-        fallbackCatalog.find((c) => c.host.toLowerCase() === server.host.toLowerCase());
       const defaultVer = server.version || catalogEntry?.version || "1.20.1";
 
       setTargetServerIdForNewInstance(server.id);

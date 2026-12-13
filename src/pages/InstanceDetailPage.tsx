@@ -28,6 +28,7 @@ import { useEffect, useMemo, useState } from "react";
 import instanceDefaultImage from "../assets/instance-default.png";
 import { ModpackUpdateModal } from "../components/instances/ModpackUpdateModal";
 import { InstanceEditModal } from "../components/instances/InstanceEditModal";
+import { ShareInstanceModal } from "../components/instances/ShareInstanceModal";
 import { LaunchErrorNotice } from "../components/launcher/LaunchErrorNotice";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -45,8 +46,6 @@ import type {
   ContentType,
   CrashReportDetails,
   DownloadItem,
-  ExportInstanceFolder,
-  ExportInstanceFormat,
   InstanceContentCategory,
   InstanceContentEntry,
   LaunchEvent,
@@ -91,21 +90,7 @@ const categories: Array<{
   { id: "world", label: "Mundos", icon: MapIcon },
 ];
 
-const defaultExportFolders: ExportInstanceFolder[] = [
-  "config",
-  "datapacks",
-  "mods",
-  "resourcepacks",
-  "shaderpacks",
-];
 
-const exportFolderLabels: Record<ExportInstanceFolder, string> = {
-  config: "config",
-  datapacks: "datapacks",
-  mods: "mods",
-  resourcepacks: "resourcepacks",
-  shaderpacks: "shaderpacks",
-};
 
 export const InstanceDetailPage = ({
   instance,
@@ -161,9 +146,6 @@ export const InstanceDetailPage = ({
   const [shareOpen, setShareOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [updateTargetVersion, setUpdateTargetVersion] = useState<{ id: string; name: string } | null>(null);
-  const [exportFolders, setExportFolders] =
-    useState<ExportInstanceFolder[]>(defaultExportFolders);
-  const [exportFormat, setExportFormat] = useState<ExportInstanceFormat>("zip");
   const effectiveSelectedLog =
     selectedLog ??
     inspection.data?.logs.find((log) => log.name.toLowerCase().startsWith("[crash]"))
@@ -227,28 +209,7 @@ export const InstanceDetailPage = ({
       void queryClient.invalidateQueries({ queryKey: ["downloads"] });
     },
   });
-  const exportProfile = useMutation({
-    mutationFn: () =>
-      launcherApi.exportInstance({
-        instanceId: current.id,
-        format: exportFormat,
-        folders: exportFolders,
-      }),
-    onSuccess: async (result) => {
-      if (!result) return;
-      setShareOpen(false);
-      await dialog.alert({
-        title: "Perfil exportado com sucesso",
-        description: `Pacote salvo em ${result.filePath}.${
-          result.manifestFiles > 0
-            ? ` O pacote possui ${result.manifestFiles} arquivo(s) em manifesto e ${result.overrideFiles} arquivo(s) em overrides.`
-            : ` O pacote contém ${result.overrideFiles} arquivo(s) incluídos.`
-        }`,
-        confirmLabel: "Concluir",
-        tone: "success",
-      });
-    },
-  });
+
 
   const content = useMemo(() => inspection.data?.content ?? [], [inspection.data]);
   const visibleContent = useMemo(() => {
@@ -501,7 +462,6 @@ export const InstanceDetailPage = ({
                 >
                   <DropdownMenu.Item
                     onSelect={() => {
-                      setExportFolders(defaultExportFolders);
                       setShareOpen(true);
                     }}
                     className="flex cursor-pointer select-none items-center gap-2 rounded-lg p-2 text-sm text-gray-300 outline-none hover:bg-white/10 focus:bg-white/10"
@@ -578,119 +538,11 @@ export const InstanceDetailPage = ({
         />
       ) : null}
 
-      {shareOpen ? (
-        <div className="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-black/75 p-4 backdrop-blur-sm">
-          <section className="my-4 w-full max-w-xl overflow-hidden rounded-2xl border border-white/12 bg-[#1f1f1f] shadow-2xl shadow-black/50">
-            <div className="flex items-start justify-between gap-4 border-b border-white/10 p-5">
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#60A5FA]">
-                  {exportFormat === "mrpack"
-                    ? "Modpack Modrinth (.mrpack)"
-                    : exportFormat === "mlultimate"
-                      ? "Pacote MLUltimate (.mlultimate)"
-                      : "Pacote CurseForge (.zip)"}
-                </p>
-                <h2 className="mt-2 text-xl font-semibold text-white">Compartilhar perfil</h2>
-                <p className="mt-2 text-sm leading-6 text-[#94A3B8]">
-                  {exportFormat === "mrpack"
-                    ? "Cria um arquivo .mrpack compatível com o Modrinth com índice e pasta overrides."
-                    : exportFormat === "mlultimate"
-                      ? "Cria um pacote nativo .mlultimate com configuração completa para restauração direta."
-                      : "Cria um arquivo .zip com manifest.json e overrides, compatível com CurseForge e MLUltimate."}
-                </p>
-              </div>
-              <button
-                type="button"
-                className="rounded-xl p-2 text-[#94A3B8] hover:bg-white/8 hover:text-white"
-                onClick={() => setShareOpen(false)}
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <div className="space-y-5 p-5">
-              <div>
-                <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-[#94A3B8]">
-                  Escolha o formato do arquivo
-                </p>
-                <div className="grid grid-cols-3 gap-2">
-                  {[
-                    { id: "zip" as const, label: ".zip", desc: "CurseForge / Geral" },
-                    { id: "mrpack" as const, label: ".mrpack", desc: "Modrinth" },
-                    { id: "mlultimate" as const, label: ".mlultimate", desc: "Nativo MLUltimate" },
-                  ].map((fmt) => (
-                    <button
-                      key={fmt.id}
-                      type="button"
-                      onClick={() => setExportFormat(fmt.id)}
-                      className={`flex flex-col items-center rounded-xl border p-3 text-center transition ${
-                        exportFormat === fmt.id
-                          ? "border-[#3B82F6] bg-[#3B82F6]/15 text-white shadow-md shadow-blue-500/10"
-                          : "border-white/10 bg-[#161B22] text-[#94A3B8] hover:border-white/20 hover:text-white"
-                      }`}
-                    >
-                      <span className="font-mono text-sm font-bold text-white">{fmt.label}</span>
-                      <span className="mt-1 text-[11px] text-[#94A3B8]">{fmt.desc}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <p className="mb-3 text-sm font-semibold text-white">
-                  Selecione os arquivos e pastas do pacote
-                </p>
-                <div className="overflow-hidden rounded-xl border border-white/10 bg-[#161B22]">
-                  {defaultExportFolders.map((folder) => {
-                    const checked = exportFolders.includes(folder);
-                    return (
-                      <label
-                        key={folder}
-                        className="flex cursor-pointer items-center gap-3 border-b border-white/8 px-4 py-3 text-sm text-[#D8DEE9] last:border-0 hover:bg-white/5"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            setExportFolders((current) =>
-                              checked
-                                ? current.filter((item) => item !== folder)
-                                : [...current, folder],
-                            )
-                          }
-                          className="h-5 w-5 accent-[#3B82F6]"
-                        />
-                        <span className="font-medium">{exportFolderLabels[folder]}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-              {exportProfile.error instanceof Error ? (
-                <div className="rounded-xl border border-red-400/20 bg-red-500/10 px-3 py-2 text-sm text-red-100">
-                  {exportProfile.error.message}
-                </div>
-              ) : null}
-            </div>
-            <div className="flex justify-end gap-3 border-t border-white/10 px-5 py-4">
-              <Button
-                type="button"
-                variant="secondary"
-                onClick={() => setShareOpen(false)}
-              >
-                Cancelar
-              </Button>
-              <Button
-                type="button"
-                onClick={() => exportProfile.mutate()}
-                disabled={exportFolders.length === 0 || exportProfile.isPending}
-              >
-                <Share2 className="h-4 w-4" />
-                {exportProfile.isPending ? "Exportando..." : "Exportar"}
-              </Button>
-            </div>
-          </section>
-        </div>
-      ) : null}
+      <ShareInstanceModal
+        instance={current}
+        isOpen={shareOpen}
+        onClose={() => setShareOpen(false)}
+      />
 
       <InstanceEditModal
         instance={current}
@@ -700,11 +552,14 @@ export const InstanceDetailPage = ({
 
       <ModpackUpdateModal
         instanceId={current.id}
+        instanceName={current.name}
+        sourceProvider={current.sourceProvider}
+        sourceProjectId={current.sourceProjectId}
         isOpen={updateTargetVersion !== null}
         onOpenChange={(open) => !open && setUpdateTargetVersion(null)}
         newVersionId={updateTargetVersion?.id || ""}
         newVersionNumber={updateTargetVersion?.name || ""}
-        autoUpdateEnabled={current.autoUpdateModpack ?? true}
+        autoUpdateEnabled={current.autoUpdateModpack ?? false}
       />
 
       <div className="flex gap-5 overflow-x-auto border-b border-white/10">
@@ -872,7 +727,7 @@ export const InstanceDetailPage = ({
                     variant="secondary"
                     onClick={() => updateOne.mutate(item.installedContentId!)}
                   >
-                    Update
+                    Atualizar
                   </Button>
                 ) : null}
                 <button
@@ -1179,20 +1034,15 @@ const categoryToContentType = (
 
 const findInstanceDownload = (downloads: DownloadItem[], instance: LauncherInstance) => {
   const gameDir = normalizePath(instance.gameDir);
-  const needles = [
-    `minecraft ${instance.minecraftVersion}`,
-    `${instance.loader} ${instance.minecraftVersion}`,
-    instance.name,
-  ];
+  const instanceNameLower = instance.name.trim().toLowerCase();
 
   return downloads.find((download) => {
     if (!["queued", "running"].includes(download.status)) return false;
+    if (download.groupId && download.groupId === instance.id) return true;
     const destination = normalizePath(download.destination);
+    if (destination === gameDir || destination.startsWith(`${gameDir}/`)) return true;
     const label = download.label.toLowerCase();
-    return (
-      destination.startsWith(gameDir) ||
-      needles.some((needle) => label.includes(needle.toLowerCase()))
-    );
+    return Boolean(instanceNameLower.length >= 3 && label.includes(instanceNameLower));
   });
 };
 

@@ -302,6 +302,11 @@ export const launcherApi = {
     return window.mlultimate.instances.selectArchiveFile();
   },
 
+  selectDirectory: async (title?: string) => {
+    if (!hasBridge()) throw desktopOnly();
+    return window.mlultimate.instances.selectDirectory(title);
+  },
+
   importInstance: async (input: ImportInstanceInput) => {
     if (!hasBridge()) throw desktopOnly();
     return window.mlultimate.instances.importInstance(input);

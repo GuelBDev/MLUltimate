@@ -761,9 +761,8 @@ export class ContentService {
     }
 
     const currentPath = row.file_path;
-    const targetPath = input.enabled
-      ? currentPath.replace(/\.disabled$/i, "")
-      : `${currentPath}.disabled`;
+    const basePath = currentPath.replace(/\.disabled$/i, "");
+    const targetPath = input.enabled ? basePath : `${basePath}.disabled`;
 
     if (existsSync(currentPath) && path.resolve(currentPath) !== path.resolve(targetPath)) {
       await rename(currentPath, targetPath);
@@ -821,18 +820,14 @@ export class ContentService {
 
       const normRowId = row.project_id.toLowerCase().replace(/[^a-z0-9]/g, "");
       const normRowName = row.name.toLowerCase().replace(/[^a-z0-9]/g, "");
-      const normRowFile = row.file_name.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const normRowFile = row.file_name
+        .toLowerCase()
+        .replace(/\.disabled$/i, "")
+        .replace(/[^a-z0-9]/g, "");
 
       for (const key of normalizedKeys) {
         if (key.length < 3) continue;
-        if (
-          normRowId === key ||
-          normRowName === key ||
-          normRowName.startsWith(key) ||
-          key.startsWith(normRowName) ||
-          normRowFile.startsWith(key) ||
-          normRowFile.includes(key)
-        ) {
+        if (normRowId === key || normRowName === key || normRowFile === key) {
           return row;
         }
       }
@@ -1078,6 +1073,7 @@ export class ContentService {
       url: file.downloadUrl ?? (await this.getCurseForgeDownloadUrl(row.project_id, file.id).catch(() =>
         curseForgeCdnDownloadUrl(file),
       )),
+      sha1: curseForgeSha1(file),
       gameVersions: file.gameVersions.filter(isMinecraftVersion),
       loaders: file.gameVersions.map((version) => version.toLowerCase()).filter(isLoaderType),
     };
@@ -1091,10 +1087,27 @@ export class ContentService {
       const version = input.versionId
         ? versions.find((candidate) => candidate.id === input.versionId)
         : versions.find((candidate) => {
+            const isRelease = !candidate.version_type || candidate.version_type === "release";
+            if (input.type === "modpack") {
+              return isRelease && candidate.files.some((f) => f.filename.toLowerCase().endsWith(".mrpack"));
+            }
             const loaders = candidate.loaders.filter(isLoaderType);
-            return input.type === "modpack" || loaders.length > 0;
-          }) ?? versions.at(0);
-      const file = version?.files.find((candidate) => candidate.primary) ?? version?.files.at(0);
+            return isRelease && loaders.length > 0;
+          }) ??
+          versions.find((candidate) => {
+            const loaders = candidate.loaders.filter(isLoaderType);
+            return input.type === "modpack"
+              ? candidate.files.some((f) => f.filename.toLowerCase().endsWith(".mrpack"))
+              : loaders.length > 0;
+          }) ??
+          versions.at(0);
+      const file =
+        input.type === "modpack"
+          ? version?.files.find((candidate) => candidate.primary && candidate.filename.toLowerCase().endsWith(".mrpack")) ??
+            version?.files.find((candidate) => candidate.filename.toLowerCase().endsWith(".mrpack")) ??
+            version?.files.find((candidate) => candidate.primary) ??
+            version?.files.at(0)
+          : version?.files.find((candidate) => candidate.primary) ?? version?.files.at(0);
 
       if (!version || !file) {
         throw new Error("Nenhum arquivo Modrinth foi encontrado para criar a instancia.");
@@ -1143,7 +1156,7 @@ export class ContentService {
           return input.type === "modpack"
             ? !candidate.isServerPack && candidate.fileName.toLowerCase().endsWith(".zip")
             : loaders.length > 0;
-        }) ?? files.at(0);
+        }) ?? (input.type === "modpack" ? undefined : files.at(0));
 
     if (!file) {
       throw new Error("Nenhum arquivo CurseForge foi encontrado para criar a instancia.");
@@ -1157,6 +1170,7 @@ export class ContentService {
       url: file.downloadUrl ?? (await this.getCurseForgeDownloadUrl(input.projectId, file.id).catch(() =>
         curseForgeCdnDownloadUrl(file),
       )),
+      sha1: curseForgeSha1(file),
       gameVersions: file.gameVersions.filter(isMinecraftVersion),
       loaders: file.gameVersions.map((version) => version.toLowerCase()).filter(isLoaderType),
     };
@@ -1978,11 +1992,7 @@ export class ContentService {
       );
     }
 
-    if (
-      existing &&
-      (existing.version_id === input.versionId || existsSync(destination)) &&
-      existsSync(existing.file_path)
-    ) {
+    if (existing && existing.version_id === input.versionId && existsSync(existing.file_path)) {
       return rowToInstalledContent(existing);
     }
 
@@ -2676,6 +2686,10 @@ const curseForgeSha1 = (file: z.infer<typeof curseForgeFilesSchema>["data"][numb
   file.hashes.find((hash) => hash.algo === 1)?.value;
 
 const curseForgeCdnDownloadUrl = (file: z.infer<typeof curseForgeFilesSchema>["data"][number]) => {
+  if (!file.isAvailable) {
+    throw new Error(`Arquivo CurseForge indisponivel: ${file.fileName}.`);
+  }
+
   const folder = Math.floor(file.id / 1000);
   const fileSlot = String(file.id % 1000).padStart(3, "0");
 

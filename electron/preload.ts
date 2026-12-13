@@ -128,6 +128,8 @@ const api = {
       ipcRenderer.invoke("instances:select-icon") as Promise<InstanceIconSelection | null>,
     selectArchiveFile: () =>
       ipcRenderer.invoke("instances:select-archive-file") as Promise<{ filePath: string; fileName: string } | null>,
+    selectDirectory: (title?: string) =>
+      ipcRenderer.invoke("instances:select-directory", title) as Promise<string | null>,
     importInstance: (input: ImportInstanceInput) =>
       ipcRenderer.invoke("instances:import", input) as Promise<LauncherInstance | null>,
     exportInstance: (input: ExportInstanceInput) =>

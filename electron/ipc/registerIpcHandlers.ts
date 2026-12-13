@@ -65,6 +65,7 @@ const createInstanceSchema = z.object({
   ramMb: z.number(),
   javaPath: z.string().optional(),
   iconPath: z.string().optional(),
+  gameDir: z.string().optional(),
   contentManagementEnabled: z.boolean().optional(),
 });
 
@@ -575,6 +576,9 @@ export const registerIpcHandlers = ({
   );
   ipcMain.handle("instances:select-archive-file", async () =>
     instances.selectArchiveFile(),
+  );
+  ipcMain.handle("instances:select-directory", async (_, title?: unknown) =>
+    instances.selectDirectory(typeof title === "string" ? title : undefined),
   );
   ipcMain.handle("instances:import", async (_, input: unknown) =>
     instances.importInstance(importInstanceSchema.parse(input)),

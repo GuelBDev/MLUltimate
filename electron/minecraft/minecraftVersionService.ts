@@ -756,14 +756,18 @@ export class MinecraftVersionService {
     }
 
     const is1201 = minecraftVersion === "1.20.1";
+    const resolvedArtifactVersion =
+      is1201 && !neoForgeVersion.startsWith("1.20.1-")
+        ? `1.20.1-${neoForgeVersion}`
+        : neoForgeVersion;
     const installerDir = path.join(this.rootDir, "loaders", "neoforge", minecraftVersion);
     const installerJarName = is1201
-      ? `forge-${neoForgeVersion}-installer.jar`
-      : `neoforge-${neoForgeVersion}-installer.jar`;
+      ? `forge-${resolvedArtifactVersion}-installer.jar`
+      : `neoforge-${resolvedArtifactVersion}-installer.jar`;
     const installerPath = path.join(installerDir, installerJarName);
     const installerUrl = is1201
-      ? `${NEOFORGE_MAVEN}/net/neoforged/forge/${neoForgeVersion}/${installerJarName}`
-      : `${NEOFORGE_MAVEN}/net/neoforged/neoforge/${neoForgeVersion}/${installerJarName}`;
+      ? `${NEOFORGE_MAVEN}/net/neoforged/forge/${resolvedArtifactVersion}/${installerJarName}`
+      : `${NEOFORGE_MAVEN}/net/neoforged/neoforge/${resolvedArtifactVersion}/${installerJarName}`;
     const taskId = this.downloads.createTask(
       `NeoForge ${minecraftVersion}`,
       installerDir,
@@ -872,7 +876,7 @@ export class MinecraftVersionService {
       );
     }
 
-    const requested = normalizeNeoForgeVersion(requestedNeoForgeVersion);
+    const requested = normalizeNeoForgeVersion(requestedNeoForgeVersion, minecraftVersion);
 
     if (requested) {
       return requested;
@@ -1723,7 +1727,7 @@ const normalizeForgeVersion = (minecraftVersion: string, version?: string) => {
     : `${minecraftVersion}-${withoutPrefix}`;
 };
 
-const normalizeNeoForgeVersion = (version?: string) => {
+const normalizeNeoForgeVersion = (version?: string, minecraftVersion?: string) => {
   const trimmed = version?.trim();
 
   if (!trimmed) {
@@ -1735,6 +1739,10 @@ const normalizeNeoForgeVersion = (version?: string) => {
     clean = clean.slice("neoforge-".length);
   } else if (clean.toLowerCase().startsWith("forge-")) {
     clean = clean.slice("forge-".length);
+  }
+
+  if (minecraftVersion === "1.20.1" && clean && !clean.startsWith("1.20.1-")) {
+    return `1.20.1-${clean}`;
   }
 
   return clean;

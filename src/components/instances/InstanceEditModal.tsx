@@ -1,5 +1,5 @@
 import { useState, useMemo, type FormEvent } from "react";
-import { ImagePlus, X } from "lucide-react";
+import { FolderOpen, ImagePlus, Lock, X } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import instanceDefaultImage from "../../assets/instance-default.png";
 import { Button } from "../ui/button";
@@ -82,8 +82,10 @@ export const InstanceEditModal = ({
   const [ramMb, setRamMb] = useState(DEFAULT_RAM_MB);
   const [ramMode, setRamMode] = useState<RamMode>("recommended");
   const [contentManagementEnabled, setContentManagementEnabled] = useState(true);
+  const [autoUpdateModpack, setAutoUpdateModpack] = useState(false);
   const [selectedIconPath, setSelectedIconPath] = useState("");
   const [selectedIconPreview, setSelectedIconPreview] = useState("");
+  const [customGameDir, setCustomGameDir] = useState("");
 
   const maxRamMb = useMemo(
     () => clampMaxRamMb(systemMemory.data?.totalMb ?? FALLBACK_MAX_RAM_MB),
@@ -93,7 +95,7 @@ export const InstanceEditModal = ({
   const [prevInstanceKey, setPrevInstanceKey] = useState<string | null>(null);
   const currentInstanceKey = isOpen
     ? instance
-      ? `${instance.id}:${instance.name}:${instance.minecraftVersion}:${instance.loader}:${instance.ramMb}:${instance.contentManagementEnabled}:${instance.updatedAt ?? ""}`
+      ? `${instance.id}:${instance.name}:${instance.minecraftVersion}:${instance.loader}:${instance.ramMb}:${instance.contentManagementEnabled}:${instance.autoUpdateModpack}:${instance.updatedAt ?? ""}`
       : "__new__"
     : null;
 
@@ -106,18 +108,22 @@ export const InstanceEditModal = ({
         setLoader(instance.loader);
         setRamMode(instance.ramMb === DEFAULT_RAM_MB ? "recommended" : "custom");
         setContentManagementEnabled(instance.contentManagementEnabled ?? true);
+        setAutoUpdateModpack(instance.autoUpdateModpack ?? false);
         setRamMb(clampRamMb(instance.ramMb, maxRamMb));
         setSelectedIconPath("");
         setSelectedIconPreview(instance.iconDataUrl ?? "");
+        setCustomGameDir(instance.gameDir ?? "");
       } else {
         setName("");
         setMinecraftVersion("");
         setLoader("vanilla");
         setRamMode("recommended");
         setContentManagementEnabled(true);
+        setAutoUpdateModpack(false);
         setRamMb(clampRamMb(DEFAULT_RAM_MB, maxRamMb));
         setSelectedIconPath("");
         setSelectedIconPreview("");
+        setCustomGameDir("");
       }
     }
   }
@@ -149,6 +155,13 @@ export const InstanceEditModal = ({
     setSelectedIconPreview(icon.iconDataUrl);
   };
 
+  const selectGameDir = async () => {
+    const selected = await launcherApi.selectDirectory("Selecionar pasta para a nova instância");
+    if (selected) {
+      setCustomGameDir(selected);
+    }
+  };
+
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
 
@@ -160,6 +173,7 @@ export const InstanceEditModal = ({
           ramMb: normalizedRamMb,
           iconPath: selectedIconPath || undefined,
           contentManagementEnabled,
+          autoUpdateModpack,
         },
         {
           onSuccess: (updated) => {
@@ -181,12 +195,16 @@ export const InstanceEditModal = ({
         loader,
         ramMb: normalizedRamMb,
         iconPath: selectedIconPath || undefined,
+        gameDir: customGameDir.trim() || undefined,
         contentManagementEnabled,
       },
       {
-        onSuccess: () => {
+        onSuccess: (created) => {
           onClose();
           void queryClient.invalidateQueries({ queryKey: ["instances"] });
+          if (created && onSaved) {
+            onSaved(created);
+          }
         },
       },
     );
@@ -255,6 +273,48 @@ export const InstanceEditModal = ({
                   required
                 />
               </label>
+
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-sm font-semibold text-white">
+                    <FolderOpen className="h-4 w-4 text-[#60A5FA]" />
+                    Pasta da Instância
+                  </span>
+                  {instance && (
+                    <span className="flex items-center gap-1 text-[11px] font-medium text-amber-400/90">
+                      <Lock className="h-3 w-3" /> Fixo após criação
+                    </span>
+                  )}
+                </div>
+                {instance ? (
+                  <div className="mt-2 flex h-11 items-center truncate rounded-xl border border-white/5 bg-[#0D1117]/50 px-3 font-mono text-xs text-white/50 select-all">
+                    {instance.gameDir}
+                  </div>
+                ) : (
+                  <div className="mt-2 flex gap-2">
+                    <input
+                      value={customGameDir}
+                      onChange={(event) => setCustomGameDir(event.target.value)}
+                      className="h-11 flex-1 rounded-xl border border-white/10 bg-[#0D1117] px-3 font-mono text-xs text-white outline-none focus:border-[#60A5FA]/70 placeholder:text-white/30"
+                      placeholder="(Padrão: Instances/<nome>)"
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      className="h-11 shrink-0 rounded-xl px-3 text-xs"
+                      onClick={selectGameDir}
+                    >
+                      <FolderOpen className="h-4 w-4" />
+                      Procurar
+                    </Button>
+                  </div>
+                )}
+                {!instance && (
+                  <p className="mt-1.5 text-xs text-[#94A3B8]">
+                    Opcional. Escolha onde salvar esta instância no seu PC. Não será possível alterar após a criação.
+                  </p>
+                )}
+              </div>
 
               <label className="block">
                 <span className="text-sm font-semibold text-white">Minecraft Version</span>
@@ -336,6 +396,17 @@ export const InstanceEditModal = ({
                   <p className="mt-2 text-xs leading-5 text-[#94A3B8]">
                     Quando desligado, o launcher nao altera mods, texturas ou shaders deste perfil.
                   </p>
+                  {instance?.sourceProjectId ? (
+                    <label className="mt-3 flex cursor-pointer items-center gap-3 border-t border-white/10 pt-3 text-sm text-[#D8DEE9]">
+                      <input
+                        type="checkbox"
+                        checked={autoUpdateModpack}
+                        onChange={(event) => setAutoUpdateModpack(event.target.checked)}
+                        className="h-5 w-5 accent-[#3B82F6]"
+                      />
+                      Atualizar modpack automaticamente ao iniciar (Auto-Update)
+                    </label>
+                  ) : null}
                 </div>
 
                 <div className="flex items-start justify-between gap-4">

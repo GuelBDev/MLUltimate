@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { ImagePlus, Plus, Trash2, Upload, X } from "lucide-react";
+import { FolderOpen, ImagePlus, Lock, Plus, Trash2, Upload, X } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import instanceDefaultImage from "../assets/instance-default.png";
 import { LaunchErrorNotice } from "../components/launcher/LaunchErrorNotice";
 import { InstanceTile } from "../components/library/InstanceTile";
 import { InstanceTrashModal } from "../components/library/InstanceTrashModal";
+import { ShareInstanceModal } from "../components/instances/ShareInstanceModal";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Card } from "../components/ui/card";
@@ -35,18 +36,56 @@ const isNeoForgeSupportedVersion = (minecraftVersion: string) => {
   return false;
 };
 
-const loaderOptions: Array<{
-  id: LoaderType;
-  title: string;
-  description: string;
-}> = [
-  { id: "vanilla", title: "Vanilla", description: "Minecraft limpo, ideal para texturas." },
-  { id: "fabric", title: "Fabric", description: "Leve, moderno e bom para mods." },
-  { id: "iris-sodium", title: "Iris + Sodium", description: "Shaders com otimização de FPS." },
-  { id: "forge", title: "Forge", description: "Compatível com mods clássicos." },
-  { id: "neoforge", title: "NeoForge", description: "Ecossistema Forge moderno." },
-  { id: "quilt", title: "Quilt", description: "Loader leve derivado do Fabric." },
+const DEFAULT_RAM_MB = 4096;
+const MIN_RAM_MB = 2048;
+const RAM_STEP_MB = 512;
+const FALLBACK_MAX_RAM_MB = 16384;
+
+const loaderOptions: Array<{ id: LoaderType; title: string; description: string }> = [
+  {
+    id: "vanilla",
+    title: "Vanilla",
+    description: "Minecraft padrão sem modificações.",
+  },
+  {
+    id: "fabric",
+    title: "Fabric",
+    description: "Modloader leve e rápido para a maioria dos mods modernos.",
+  },
+  {
+    id: "forge",
+    title: "Forge",
+    description: "Modloader tradicional com amplo suporte da comunidade.",
+  },
+  {
+    id: "neoforge",
+    title: "NeoForge",
+    description: "Nova geração do Forge para versões modernas do jogo.",
+  },
+  {
+    id: "quilt",
+    title: "Quilt",
+    description: "Ecossistema moderno focado em compatibilidade.",
+  },
 ];
+
+const clampMaxRamMb = (value: number) => {
+  const safeValue = Number.isFinite(value) && value > 0 ? value : FALLBACK_MAX_RAM_MB;
+  return Math.max(MIN_RAM_MB, Math.floor(safeValue / RAM_STEP_MB) * RAM_STEP_MB);
+};
+
+const clampRamMb = (value: number, maxRamMb = FALLBACK_MAX_RAM_MB) => {
+  const safeValue = Number.isFinite(value) ? value : DEFAULT_RAM_MB;
+  const steppedValue = Math.round(safeValue / RAM_STEP_MB) * RAM_STEP_MB;
+
+  return Math.min(maxRamMb, Math.max(MIN_RAM_MB, steppedValue));
+};
+
+const formatRam = (ramMb: number) =>
+  ramMb % 1024 === 0 ? `${ramMb / 1024} GB` : `${(ramMb / 1024).toFixed(1)} GB`;
+
+const getCustomDefaultRam = (maxRamMb: number) =>
+  Math.min(maxRamMb, Math.max(MIN_RAM_MB, 8192));
 
 const mapDownloadsToInstances = (
   downloads: DownloadItem[],
@@ -76,31 +115,12 @@ const normalizePath = (value: string) =>
   value.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
 const isSameOrInsidePath = (childPath: string, parentPath: string) =>
   childPath === parentPath || childPath.startsWith(`${parentPath}/`);
-const DEFAULT_RAM_MB = 4096;
-const MIN_RAM_MB = 1024;
-const FALLBACK_MAX_RAM_MB = 16384;
-const RAM_STEP_MB = 512;
+
 type RamMode = "recommended" | "custom";
-
-const clampMaxRamMb = (value: number) => Math.max(MIN_RAM_MB, Math.floor(value));
-
-const clampRamMb = (value: number, maxRamMb = FALLBACK_MAX_RAM_MB) => {
-  const safeValue = Number.isFinite(value) ? value : DEFAULT_RAM_MB;
-  const steppedValue = Math.round(safeValue / RAM_STEP_MB) * RAM_STEP_MB;
-
-  return Math.min(maxRamMb, Math.max(MIN_RAM_MB, steppedValue));
-};
-
-const formatRam = (ramMb: number) =>
-  ramMb % 1024 === 0 ? `${ramMb / 1024} GB` : `${(ramMb / 1024).toFixed(1)} GB`;
-
-const getCustomDefaultRam = (maxRamMb: number) =>
-  Math.min(maxRamMb, Math.max(MIN_RAM_MB, 8192));
 
 export const LibraryPage = ({ onExploreInstance }: LibraryPageProps) => {
   const queryClient = useQueryClient();
   const dialog = useAppDialog();
-  const { versions } = useMinecraftVersions();
   const {
     instances,
     createInstance,
@@ -109,18 +129,28 @@ export const LibraryPage = ({ onExploreInstance }: LibraryPageProps) => {
     openFolder,
     importInstance,
   } = useInstances();
-  const downloads = useDownloads();
-  const runningInstances = useRunningInstances();
+  const { versions } = useMinecraftVersions();
   const systemMemory = useQuery({
     queryKey: ["system-memory"],
     queryFn: launcherApi.getSystemMemory,
     staleTime: Number.POSITIVE_INFINITY,
   });
-  const [modalOpen, setModalOpen] = useState(false);
-  const [importOpen, setImportOpen] = useState(false);
-  const [importCode, setImportCode] = useState("");
+  const maxRamMb = useMemo(
+    () => clampMaxRamMb(systemMemory.data?.totalMb ?? FALLBACK_MAX_RAM_MB),
+    [systemMemory.data?.totalMb],
+  );
+  const downloads = useDownloads();
+  const runningInstances = useRunningInstances();
+  const { launchEvents, cancelLaunch: cancelLaunchProcess } = useLaunchEvents();
+  const { trashList } = useTrash();
+  const trashedCount = trashList.data?.length ?? 0;
   const [selected, setSelected] = useState<LauncherInstance | null>(null);
   const [editing, setEditing] = useState<LauncherInstance | null>(null);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [shareInstance, setShareInstance] = useState<LauncherInstance | null>(null);
+  const [importCode, setImportCode] = useState("");
   const [name, setName] = useState("");
   const [minecraftVersion, setMinecraftVersion] = useState("");
   const [loader, setLoader] = useState<LoaderType>("vanilla");
@@ -129,15 +159,12 @@ export const LibraryPage = ({ onExploreInstance }: LibraryPageProps) => {
   const [contentManagementEnabled, setContentManagementEnabled] = useState(true);
   const [selectedIconPath, setSelectedIconPath] = useState("");
   const [selectedIconPreview, setSelectedIconPreview] = useState("");
+  const [customGameDir, setCustomGameDir] = useState("");
+  const [instanceToDelete, setInstanceToDelete] = useState<LauncherInstance | null>(null);
   const [launchErrorLog, setLaunchErrorLog] = useState<string | null>(null);
   const [activeCrashReport, setActiveCrashReport] = useState<CrashReportDetails | null>(null);
   const [errorInstanceId, setErrorInstanceId] = useState<string | null>(null);
-  const { launchEvents, cancelLaunch: cancelLaunchProcess } = useLaunchEvents();
-  const { trashList } = useTrash();
-  const [trashOpen, setTrashOpen] = useState(false);
-  const trashedCount = trashList.data?.length ?? 0;
   const [openMenuInstanceId, setOpenMenuInstanceId] = useState<string | null>(null);
-  const [instanceToDelete, setInstanceToDelete] = useState<LauncherInstance | null>(null);
 
   const releaseVersions = useMemo(
     () =>
@@ -151,10 +178,6 @@ export const LibraryPage = ({ onExploreInstance }: LibraryPageProps) => {
   const activeDownloadsByInstance = useMemo(
     () => mapDownloadsToInstances(downloads.data ?? [], visibleInstances),
     [downloads.data, visibleInstances],
-  );
-  const maxRamMb = useMemo(
-    () => clampMaxRamMb(systemMemory.data?.totalMb ?? FALLBACK_MAX_RAM_MB),
-    [systemMemory.data?.totalMb],
   );
   const customRam = ramMode === "custom";
   const updateRamMb = (value: number) => setRamMb(clampRamMb(value, maxRamMb));
@@ -180,6 +203,7 @@ export const LibraryPage = ({ onExploreInstance }: LibraryPageProps) => {
     setRamMb(clampRamMb(DEFAULT_RAM_MB, maxRamMb));
     setSelectedIconPath("");
     setSelectedIconPreview("");
+    setCustomGameDir("");
     setModalOpen(true);
   };
 
@@ -193,6 +217,7 @@ export const LibraryPage = ({ onExploreInstance }: LibraryPageProps) => {
     setRamMb(clampRamMb(instance.ramMb, maxRamMb));
     setSelectedIconPath("");
     setSelectedIconPreview(instance.iconDataUrl ?? "");
+    setCustomGameDir(instance.gameDir ?? "");
     setModalOpen(true);
   };
 
@@ -205,6 +230,13 @@ export const LibraryPage = ({ onExploreInstance }: LibraryPageProps) => {
 
     setSelectedIconPath(icon.iconPath);
     setSelectedIconPreview(icon.iconDataUrl);
+  };
+
+  const selectGameDir = async () => {
+    const selectedPath = await launcherApi.selectDirectory("Selecionar pasta para a nova instância");
+    if (selectedPath) {
+      setCustomGameDir(selectedPath);
+    }
   };
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
@@ -237,6 +269,7 @@ export const LibraryPage = ({ onExploreInstance }: LibraryPageProps) => {
         loader,
         ramMb: normalizedRamMb,
         iconPath: selectedIconPath || undefined,
+        gameDir: customGameDir.trim() || undefined,
         contentManagementEnabled,
       },
       {
@@ -450,6 +483,7 @@ export const LibraryPage = ({ onExploreInstance }: LibraryPageProps) => {
             onOpen={setSelected}
             onPlay={play}
             onEdit={openEdit}
+            onShare={(item) => setShareInstance(item)}
             onDelete={(item) => setInstanceToDelete(item)}
             onOpenFolder={(item) => openFolder.mutate(item.id)}
             onKill={killInstance}
@@ -530,10 +564,52 @@ export const LibraryPage = ({ onExploreInstance }: LibraryPageProps) => {
                     onChange={(event) => setName(event.target.value)}
                     className="mt-2 h-11 w-full rounded-xl border border-white/10 bg-[#0D1117] px-3 text-sm text-white outline-none focus:border-[#60A5FA]/70"
                     placeholder="Profile name"
-                    minLength={2}
-                    required
-                  />
-                </label>
+                  minLength={2}
+                  required
+                />
+              </label>
+
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-sm font-semibold text-white">
+                    <FolderOpen className="h-4 w-4 text-[#60A5FA]" />
+                    Pasta da Instância
+                  </span>
+                  {editing && (
+                    <span className="flex items-center gap-1 text-[11px] font-medium text-amber-400/90">
+                      <Lock className="h-3 w-3" /> Fixo após criação
+                    </span>
+                  )}
+                </div>
+                {editing ? (
+                  <div className="mt-2 flex h-11 items-center truncate rounded-xl border border-white/5 bg-[#0D1117]/50 px-3 font-mono text-xs text-white/50 select-all">
+                    {editing.gameDir}
+                  </div>
+                ) : (
+                  <div className="mt-2 flex gap-2">
+                    <input
+                      value={customGameDir}
+                      onChange={(event) => setCustomGameDir(event.target.value)}
+                      className="h-11 flex-1 rounded-xl border border-white/10 bg-[#0D1117] px-3 font-mono text-xs text-white outline-none focus:border-[#60A5FA]/70 placeholder:text-white/30"
+                      placeholder="(Padrão: Instances/<nome>)"
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      className="h-11 shrink-0 rounded-xl px-3 text-xs"
+                      onClick={selectGameDir}
+                    >
+                      <FolderOpen className="h-4 w-4" />
+                      Procurar
+                    </Button>
+                  </div>
+                )}
+                {!editing && (
+                  <p className="mt-1.5 text-xs text-[#94A3B8]">
+                    Opcional. Escolha onde salvar esta instância no seu PC. Não será possível alterar após a criação.
+                  </p>
+                )}
+              </div>
 
                 <label className="block">
                   <span className="text-sm font-semibold text-white">Minecraft Version</span>
@@ -906,6 +982,14 @@ export const LibraryPage = ({ onExploreInstance }: LibraryPageProps) => {
 
       {trashOpen ? (
         <InstanceTrashModal open={trashOpen} onClose={() => setTrashOpen(false)} />
+      ) : null}
+
+      {shareInstance ? (
+        <ShareInstanceModal
+          instance={shareInstance}
+          isOpen={Boolean(shareInstance)}
+          onClose={() => setShareInstance(null)}
+        />
       ) : null}
 
       <div className="flex flex-wrap gap-2">

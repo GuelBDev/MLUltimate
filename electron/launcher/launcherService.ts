@@ -8,6 +8,7 @@ import { getLauncherDataSubpath } from "../utils/launcherPaths";
 import { AvatarService } from "../avatar/avatarService";
 import { MicrosoftAuthService } from "../auth/microsoftAuthService";
 import { MlultimateAuthService } from "../auth/mlultimateAuthService";
+import { YggdrasilBridgeServer } from "../auth/yggdrasilBridgeServer";
 import { OfflineAuthService } from "../auth/offlineAuthService";
 import { InstanceService } from "../instances/instanceService";
 import { JavaRuntimeService } from "../java/javaRuntimeService";
@@ -32,6 +33,7 @@ export class LauncherService {
   private activeLaunches = new Map<string, LaunchState>();
   private activeLaunchEvents = new Map<string, LaunchEvent>();
   private readonly emit: EmitLaunchEvent;
+  private readonly yggdrasilBridge: YggdrasilBridgeServer;
 
   constructor(
     private readonly microsoftAuth: MicrosoftAuthService,
@@ -44,6 +46,7 @@ export class LauncherService {
     emit: EmitLaunchEvent,
     private readonly getWindowMode?: () => MinecraftWindowMode,
   ) {
+    this.yggdrasilBridge = new YggdrasilBridgeServer(this.mlultimateAuth);
     this.emit = (event: LaunchEvent) => {
       this.activeLaunchEvents.set(event.id, event);
       if (["complete", "cancelled", "closed", "killed", "error"].includes(event.type)) {
@@ -408,9 +411,9 @@ export class LauncherService {
         await this.ensureAuthlibInjector(authlibInjectorPath);
       }
 
-      const yggdrasilApiUrl = this.mlultimateAuth.getYggdrasilUrl();
+      const bridgeUrl = await this.yggdrasilBridge.start();
       jvmArgs.push(
-        `-javaagent:${authlibInjectorPath}=${yggdrasilApiUrl}`,
+        `-javaagent:${authlibInjectorPath}=${bridgeUrl}`,
         `-Dauthlibinjector.side=client`,
       );
     }
@@ -898,12 +901,17 @@ export class LauncherService {
       );
     }
 
+    const offlineUuidBytes = createHash("md5")
+      .update(`OfflinePlayer:${offlineSession.account.displayName}`)
+      .digest();
+    offlineUuidBytes[6] = ((offlineUuidBytes[6] ?? 0) & 0x0f) | 0x30; // Version 3
+    offlineUuidBytes[8] = ((offlineUuidBytes[8] ?? 0) & 0x3f) | 0x80; // Variant RFC 4122
+    const offlineUuid = offlineUuidBytes.toString("hex");
+
     return {
       provider: "offline" as const,
       name: offlineSession.account.displayName,
-      uuid: createHash("md5")
-        .update(`OfflinePlayer:${offlineSession.account.displayName}`)
-        .digest("hex"),
+      uuid: offlineUuid,
       accessToken: "0",
       userType: "legacy",
       clientId: "offline",
@@ -1153,6 +1161,7 @@ const normalizeMinecraftWindowOptions = (gameDir: string, windowMode: MinecraftW
     const isFullscreen = windowMode === "fullscreen";
     const targetValue = isFullscreen ? "fullscreen:true" : "fullscreen:false";
     let wroteFullscreen = false;
+    let wroteTouchscreen = false;
     const nextLines = lines
       .filter((line, index) => line || index < lines.length - 1)
       .map((line) => {
@@ -1161,11 +1170,19 @@ const normalizeMinecraftWindowOptions = (gameDir: string, windowMode: MinecraftW
           return targetValue;
         }
 
+        if (/^touchscreen:/i.test(line)) {
+          wroteTouchscreen = true;
+          return "touchscreen:false";
+        }
+
         return line;
       });
 
     if (!wroteFullscreen) {
       nextLines.push(targetValue);
+    }
+    if (!wroteTouchscreen) {
+      nextLines.push("touchscreen:false");
     }
 
     writeFileSync(optionsPath, `${nextLines.join("\n")}\n`, "utf8");
@@ -1175,7 +1192,7 @@ const normalizeMinecraftWindowOptions = (gameDir: string, windowMode: MinecraftW
 };
 
 const keepMinecraftWindowResizable = (pid?: number, windowMode: MinecraftWindowMode = "windowed") => {
-  if (process.platform !== "win32" || !pid) {
+  if (process.platform !== "win32" || !pid || windowMode === "fullscreen") {
     return;
   }
 
@@ -1183,6 +1200,11 @@ const keepMinecraftWindowResizable = (pid?: number, windowMode: MinecraftWindowM
   const helperPath = path.join(helperDir, "minecraft-window-repair.ps1");
   const script = `
 param([int]$TargetPid, [string]$TargetWindowMode = "windowed")
+
+if ($TargetWindowMode -eq "fullscreen") {
+  exit 0
+}
+
 $code = @'
 using System;
 using System.Runtime.InteropServices;
@@ -1313,75 +1335,73 @@ $SC_MAXIMIZE = 0xF030
 $MF_BYCOMMAND = 0x00000000
 $MF_ENABLED = 0x00000000
 $MONITOR_DEFAULTTONEAREST = 2
-$emptyTicks = 0
+$configured = 0
+$attempts = 0
+$maxAttempts = 30
 
-while ($true) {
+while ($attempts -lt $maxAttempts) {
+  $attempts += 1
   $minecraftWindows = @()
 
   try {
     $minecraftWindows = @([NativeWindow]::FindMinecraftWindows([uint]$TargetPid))
   } catch {}
 
-  foreach ($handle in $minecraftWindows) {
-    if ($handle -ne [IntPtr]::Zero) {
-      $style = [NativeWindow]::GetWindowLongPtr($handle, $GWL_STYLE).ToInt64()
-      $menu = [NativeWindow]::GetSystemMenu($handle, $false)
-      if ($menu -ne [IntPtr]::Zero) {
-        [void][NativeWindow]::EnableMenuItem($menu, $SC_SIZE, $MF_BYCOMMAND -bor $MF_ENABLED)
-        [void][NativeWindow]::EnableMenuItem($menu, $SC_MOVE, $MF_BYCOMMAND -bor $MF_ENABLED)
-        [void][NativeWindow]::EnableMenuItem($menu, $SC_MAXIMIZE, $MF_BYCOMMAND -bor $MF_ENABLED)
-      }
-      $windowRect = New-Object RECT
-      $monitorInfo = New-Object MONITORINFO
-      $monitorInfo.cbSize = [Runtime.InteropServices.Marshal]::SizeOf([MONITORINFO])
-      $monitor = [NativeWindow]::MonitorFromWindow($handle, $MONITOR_DEFAULTTONEAREST)
-      $isFullscreen = $false
+  if ($minecraftWindows.Count -gt 0) {
+    foreach ($handle in $minecraftWindows) {
+      if ($handle -ne [IntPtr]::Zero) {
+        $style = [NativeWindow]::GetWindowLongPtr($handle, $GWL_STYLE).ToInt64()
+        $menu = [NativeWindow]::GetSystemMenu($handle, $false)
+        if ($menu -ne [IntPtr]::Zero) {
+          [void][NativeWindow]::EnableMenuItem($menu, $SC_SIZE, $MF_BYCOMMAND -bor $MF_ENABLED)
+          [void][NativeWindow]::EnableMenuItem($menu, $SC_MOVE, $MF_BYCOMMAND -bor $MF_ENABLED)
+          [void][NativeWindow]::EnableMenuItem($menu, $SC_MAXIMIZE, $MF_BYCOMMAND -bor $MF_ENABLED)
+        }
+        $windowRect = New-Object RECT
+        $monitorInfo = New-Object MONITORINFO
+        $monitorInfo.cbSize = [Runtime.InteropServices.Marshal]::SizeOf([MONITORINFO])
+        $monitor = [NativeWindow]::MonitorFromWindow($handle, $MONITOR_DEFAULTTONEAREST)
+        $isFullscreen = $false
 
-      if ([NativeWindow]::GetWindowRect($handle, [ref]$windowRect) -and
-          $monitor -ne [IntPtr]::Zero -and
-          [NativeWindow]::GetMonitorInfo($monitor, [ref]$monitorInfo)) {
-        $tolerance = 3
-        $isFullscreen =
-          [Math]::Abs($windowRect.Left - $monitorInfo.rcMonitor.Left) -le $tolerance -and
-          [Math]::Abs($windowRect.Top - $monitorInfo.rcMonitor.Top) -le $tolerance -and
-          [Math]::Abs($windowRect.Right - $monitorInfo.rcMonitor.Right) -le $tolerance -and
-          [Math]::Abs($windowRect.Bottom - $monitorInfo.rcMonitor.Bottom) -le $tolerance
-      }
+        if ([NativeWindow]::GetWindowRect($handle, [ref]$windowRect) -and
+            $monitor -ne [IntPtr]::Zero -and
+            [NativeWindow]::GetMonitorInfo($monitor, [ref]$monitorInfo)) {
+          $tolerance = 3
+          $isFullscreen =
+            [Math]::Abs($windowRect.Left - $monitorInfo.rcMonitor.Left) -le $tolerance -and
+            [Math]::Abs($windowRect.Top - $monitorInfo.rcMonitor.Top) -le $tolerance -and
+            [Math]::Abs($windowRect.Right - $monitorInfo.rcMonitor.Right) -le $tolerance -and
+            [Math]::Abs($windowRect.Bottom - $monitorInfo.rcMonitor.Bottom) -le $tolerance
+        }
 
-      if ($TargetWindowMode -ne "fullscreen") {
-        $nextStyle = $style -bor $WS_OVERLAPPEDWINDOW
         if (-not $isFullscreen) {
-          $nextStyle = $nextStyle -band (-bnot $WS_POPUP)
-        }
+          $nextStyle = $style -bor $WS_OVERLAPPEDWINDOW
+          if ($nextStyle -ne $style) {
+            [void][NativeWindow]::SetWindowLongPtr($handle, $GWL_STYLE, [IntPtr]::new($nextStyle))
+            [void][NativeWindow]::SetWindowPos($handle, [IntPtr]::Zero, 0, 0, 0, 0, $flags)
+            [void][NativeWindow]::DrawMenuBar($handle)
+          }
 
-        if ($nextStyle -ne $style) {
-          [void][NativeWindow]::SetWindowLongPtr($handle, $GWL_STYLE, [IntPtr]::new($nextStyle))
-          [void][NativeWindow]::SetWindowPos($handle, [IntPtr]::Zero, 0, 0, 0, 0, $flags)
-          [void][NativeWindow]::DrawMenuBar($handle)
+          if ($TargetWindowMode -eq "borderless") {
+            [void][NativeWindow]::ShowWindow($handle, $SW_MAXIMIZE)
+          }
         }
-
-        if ($TargetWindowMode -eq "borderless" -and -not $isFullscreen) {
-          [void][NativeWindow]::ShowWindow($handle, $SW_MAXIMIZE)
-        }
+        $configured += 1
       }
+    }
+
+    if ($configured -ge 2) {
+      break
     }
   }
 
   try {
     [void](Get-Process -Id $TargetPid -ErrorAction Stop)
-    $emptyTicks = 0
   } catch {
-    if ($minecraftWindows.Count -eq 0) {
-      $emptyTicks += 1
-      if ($emptyTicks -ge 8) {
-        break
-      }
-    } else {
-      $emptyTicks = 0
-    }
+    break
   }
 
-  Start-Sleep -Milliseconds 1500
+  Start-Sleep -Milliseconds 500
 }
 `;
 

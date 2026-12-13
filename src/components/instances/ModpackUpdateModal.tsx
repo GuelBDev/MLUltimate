@@ -4,9 +4,13 @@ import { Button } from "../ui/button";
 import { launcherApi } from "../../services/launcherApi";
 import { useState } from "react";
 import { X } from "lucide-react";
+import type { ContentProvider } from "../../types/launcher";
 
 interface ModpackUpdateModalProps {
   instanceId: string;
+  instanceName?: string;
+  sourceProvider?: ContentProvider;
+  sourceProjectId?: string;
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
   newVersionId: string;
@@ -16,6 +20,9 @@ interface ModpackUpdateModalProps {
 
 export function ModpackUpdateModal({
   instanceId,
+  instanceName,
+  sourceProvider,
+  sourceProjectId,
   isOpen,
   onOpenChange,
   newVersionId,
@@ -24,22 +31,50 @@ export function ModpackUpdateModal({
 }: ModpackUpdateModalProps) {
   const queryClient = useQueryClient();
   const [autoUpdate, setAutoUpdate] = useState(autoUpdateEnabled);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [prevResetKey, setPrevResetKey] = useState<string | null>(null);
+  const resetKey = isOpen ? `${instanceId}:${newVersionId}:${autoUpdateEnabled}` : null;
+
+  if (resetKey !== prevResetKey) {
+    setPrevResetKey(resetKey);
+    if (isOpen) {
+      setAutoUpdate(autoUpdateEnabled);
+      setErrorMessage(null);
+    }
+  }
 
   const updateMutation = useMutation({
     mutationFn: async (mode: "in-place" | "new-instance") => {
-      onOpenChange(false);
+      setErrorMessage(null);
       if (autoUpdate !== autoUpdateEnabled) {
         await launcherApi.updateInstance({
           id: instanceId,
           autoUpdateModpack: autoUpdate,
         });
       }
+      if (mode === "new-instance") {
+        if (!sourceProvider || !sourceProjectId) {
+          throw new Error("Este perfil não possui projeto de origem para criar uma nova instância.");
+        }
+        return launcherApi.installContentAsInstance({
+          provider: sourceProvider,
+          projectId: sourceProjectId,
+          type: "modpack",
+          versionId: newVersionId,
+          title: instanceName ? `${instanceName} (${newVersionNumber || newVersionId})` : undefined,
+        });
+      }
       return launcherApi.updateModpack(instanceId, mode, newVersionId);
     },
     onSuccess: () => {
+      onOpenChange(false);
       void queryClient.invalidateQueries({ queryKey: ["instances"] });
       void queryClient.invalidateQueries({ queryKey: ["instance-inspection", instanceId] });
       void queryClient.invalidateQueries({ queryKey: ["modpack-update", instanceId] });
+      void queryClient.invalidateQueries({ queryKey: ["downloads"] });
+    },
+    onError: (err) => {
+      setErrorMessage(err instanceof Error ? err.message : "Não foi possível atualizar o modpack.");
     },
   });
 
@@ -68,21 +103,23 @@ export function ModpackUpdateModal({
               disabled={updateMutation.isPending}
               onClick={() => updateMutation.mutate("in-place")}
             >
-              <span className="font-semibold text-white">Atualizar nesta instância</span>
+              <span className="font-semibold text-white">
+                {updateMutation.isPending ? "Atualizando..." : "Atualizar nesta instância"}
+              </span>
               <span className="text-left text-xs font-normal text-gray-400">
-                Apaga a pasta de mods antiga e atualiza as configurações. Seus mundos, shaders e resourcepacks são mantidos.
+                Baixa e valida o pacote antes de substituir a pasta de mods (com backup automático em caso de erro). Seus mundos, shaders e resourcepacks são mantidos.
               </span>
             </Button>
 
             <Button
               variant="secondary"
               className="flex h-auto flex-col items-start gap-1 border-white/10 bg-transparent p-4 outline outline-1 outline-white/10 hover:bg-white/5"
-              disabled={updateMutation.isPending}
+              disabled={updateMutation.isPending || !sourceProvider || !sourceProjectId}
               onClick={() => updateMutation.mutate("new-instance")}
             >
               <span className="font-semibold text-white">Criar como nova instância</span>
               <span className="text-left text-xs font-normal text-gray-400">
-                Abre a tela de importação para baixar esta versão do zero, sem afetar sua instalação atual.
+                Baixa esta versão em uma nova instância separada, sem afetar sua instalação atual.
               </span>
             </Button>
 
@@ -101,6 +138,12 @@ export function ModpackUpdateModal({
                 Manter este modpack sempre atualizado (Auto-Update)
               </label>
             </div>
+
+            {errorMessage ? (
+              <div className="rounded-xl border border-red-500/25 bg-red-500/10 p-3 text-xs text-red-200">
+                {errorMessage}
+              </div>
+            ) : null}
           </div>
         </Dialog.Content>
       </Dialog.Portal>

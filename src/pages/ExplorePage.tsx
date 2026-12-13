@@ -96,10 +96,14 @@ export const ExplorePage = ({ initialType = "mod", initialInstanceId }: ExploreP
         : undefined,
     [activeInstanceId, instances.data],
   );
-  const effectiveVersion = targetInstance?.minecraftVersion ?? selectedVersion;
-  const effectiveLoader = targetInstance
-    ? normalizeContentLoader(targetInstance.loader)
-    : loader;
+  const effectiveVersion =
+    type === "modpack" ? selectedVersion : (targetInstance?.minecraftVersion ?? selectedVersion);
+  const effectiveLoader =
+    type === "modpack"
+      ? loader
+      : targetInstance
+        ? normalizeContentLoader(targetInstance.loader)
+        : loader;
   const installedContent = useInstalledContent(activeInstanceId);
   const installedUpdates = useQuery({
     queryKey: ["installed-content-updates", activeInstanceId],
@@ -113,6 +117,10 @@ export const ExplorePage = ({ initialType = "mod", initialInstanceId }: ExploreP
   );
   const visibleResults = useMemo(
     () => {
+      if (type === "modpack") {
+        return results;
+      }
+
       if (activeInstanceId && !targetInstance) {
         return [];
       }
@@ -123,7 +131,7 @@ export const ExplorePage = ({ initialType = "mod", initialInstanceId }: ExploreP
           )
         : results;
     },
-    [activeInstanceId, results, targetInstance],
+    [activeInstanceId, results, targetInstance, type],
   );
 
   const search = useMutation({
@@ -888,7 +896,7 @@ const ProjectDetails = ({
               projectBusy ||
               projectInstallState.status === "installed"
             }
-            title="Escolher instância"
+            title={current.type === "modpack" ? "Criar instância" : "Escolher instância"}
           >
             {projectBusy ? (
               <RefreshCw className="h-4 w-4 animate-spin" />

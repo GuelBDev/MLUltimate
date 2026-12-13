@@ -238,7 +238,20 @@ export class LauncherDatabase {
 
     if (!instanceColumns.includes("auto_update_modpack")) {
       database.run(
-        "ALTER TABLE instances ADD COLUMN auto_update_modpack INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE instances ADD COLUMN auto_update_modpack INTEGER NOT NULL DEFAULT 0",
+      );
+    }
+
+    const migrationKey = "migration.disable_default_auto_update_modpack_v1";
+    const migrationDone = this.get<{ key: string }>(
+      "SELECT key FROM settings WHERE key = ?",
+      [migrationKey],
+    );
+    if (!migrationDone) {
+      database.run("UPDATE instances SET auto_update_modpack = 0 WHERE auto_update_modpack = 1");
+      database.run(
+        "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+        [migrationKey, "1", new Date().toISOString()],
       );
     }
 

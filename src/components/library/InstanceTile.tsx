@@ -1,4 +1,4 @@
-import { Clock3, FolderOpen, Loader2, MoreVertical, Pencil, Play, Power, Trash2, X } from "lucide-react";
+import { Clock3, FolderOpen, Loader2, MoreVertical, Pencil, Play, Power, Share2, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import instanceDefaultImage from "../../assets/instance-default.png";
 import type { DownloadItem, LaunchEvent, LauncherInstance } from "../../types/launcher";
@@ -12,6 +12,7 @@ type InstanceTileProps = {
   onOpen: (instance: LauncherInstance) => void;
   onPlay: (instance: LauncherInstance) => void;
   onEdit: (instance: LauncherInstance) => void;
+  onShare?: (instance: LauncherInstance) => void;
   onDelete: (instance: LauncherInstance) => void;
   onOpenFolder?: (instance: LauncherInstance) => void;
   onKill?: (instance: LauncherInstance) => void;
@@ -30,6 +31,7 @@ export const InstanceTile = ({
   onOpen,
   onPlay,
   onEdit,
+  onShare,
   onDelete,
   onOpenFolder,
   onKill,
@@ -190,46 +192,58 @@ export const InstanceTile = ({
       {menuOpen ? (
         <div
           ref={menuRef}
-          className="absolute right-2 top-11 z-30 w-36 overflow-hidden rounded-sm border border-white/10 bg-[#2b2b2b] shadow-2xl"
+          className="absolute right-2 top-11 z-30 w-40 overflow-hidden rounded-sm border border-white/10 bg-[#2b2b2b] shadow-2xl"
         >
-            <button
-              type="button"
-              className="flex w-full items-center gap-2 px-3 py-2 text-sm text-white hover:bg-white/10"
-              onClick={(event) => {
-                event.stopPropagation();
-                toggleMenu(false);
-                onEdit(instance);
-              }}
-            >
-              <Pencil className="h-4 w-4" />
-              Editar
-            </button>
-            <button
-              type="button"
-              className="flex w-full items-center gap-2 px-3 py-2 text-sm text-white hover:bg-white/10"
-              onClick={(event) => {
-                event.stopPropagation();
-                toggleMenu(false);
-                onOpenFolder?.(instance);
-              }}
-            >
-              <FolderOpen className="h-4 w-4" />
-              Pasta
-            </button>
-            <button
-              type="button"
-              className="flex w-full items-center gap-2 px-3 py-2 text-sm text-red-200 hover:bg-red-500/20"
-              onClick={(event) => {
-                event.stopPropagation();
-                toggleMenu(false);
-                onDelete(instance);
-              }}
-            >
-              <Trash2 className="h-4 w-4" />
-              Excluir
-            </button>
-          </div>
-        ) : null}
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 px-3 py-2 text-sm text-white hover:bg-white/10"
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleMenu(false);
+              onShare?.(instance);
+            }}
+          >
+            <Share2 className="h-4 w-4 text-[#60A5FA]" />
+            Compartilhar
+          </button>
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 px-3 py-2 text-sm text-white hover:bg-white/10"
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleMenu(false);
+              onEdit(instance);
+            }}
+          >
+            <Pencil className="h-4 w-4" />
+            Editar
+          </button>
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 px-3 py-2 text-sm text-white hover:bg-white/10"
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleMenu(false);
+              onOpenFolder?.(instance);
+            }}
+          >
+            <FolderOpen className="h-4 w-4" />
+            Pasta
+          </button>
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 px-3 py-2 text-sm text-red-200 hover:bg-red-500/20"
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleMenu(false);
+              onDelete(instance);
+            }}
+          >
+            <Trash2 className="h-4 w-4" />
+            Excluir
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 };

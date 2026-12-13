@@ -92,6 +92,7 @@ declare global {
         updateModpack: (instanceId: string, mode: "in-place" | "new-instance", newVersionId: string) => Promise<LauncherInstance>;
         selectIcon: () => Promise<InstanceIconSelection | null>;
         selectArchiveFile: () => Promise<{ filePath: string; fileName: string } | null>;
+        selectDirectory: (title?: string) => Promise<string | null>;
         importInstance: (input: ImportInstanceInput) => Promise<LauncherInstance | null>;
         exportInstance: (input: ExportInstanceInput) => Promise<ExportInstanceResult | null>;
         inspect: (instanceId: string) => Promise<InstanceInspection>;

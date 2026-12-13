@@ -10,7 +10,6 @@ import {
   LogOut,
   Maximize2,
   Minus,
-  Moon,
   Paintbrush,
   Plus,
   Settings,
@@ -260,7 +259,6 @@ export function WindowTitleBar({
                 }}
               />
             </div>
-            <Moon className="h-3 w-3 text-white/80 fill-white/80 flex-shrink-0" />
             <span className="max-w-[100px] truncate font-bold text-white tracking-wide">{username}</span>
             <span className={cn("h-2 w-2 rounded-full flex-shrink-0", currentStatus.dotClass)} />
             {accountMenuOpen ? (

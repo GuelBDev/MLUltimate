@@ -148,7 +148,11 @@ export class DownloadManager {
         const response = await fetchWithElectronNet(url, `Download ${label}`, controller.signal);
 
         if (!response.ok || !response.body) {
-          throw new Error(`Download falhou (${response.status}) para ${label}`);
+          const message = `Download falhou (${response.status}) para ${label}`;
+          if ([400, 401, 403, 404, 410].includes(response.status)) {
+            throw new NonRetryableDownloadError(message);
+          }
+          throw new Error(message);
         }
 
         const totalBytes = Number(response.headers.get("content-length") ?? 0) || undefined;
@@ -233,8 +237,10 @@ export class DownloadManager {
           throw error;
         }
 
-        if (attempt < maxAttempts) {
+        if (attempt < maxAttempts && !(error instanceof NonRetryableDownloadError)) {
           item.bytesReceived = 0;
+          item.totalBytes = undefined;
+          item.speedBytesPerSecond = 0;
           item.progress = 0;
           if (visible) this.flush();
           await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
@@ -376,6 +382,13 @@ export class DownloadCancelledError extends Error {
   constructor() {
     super("Download cancelado.");
     this.name = "DownloadCancelledError";
+  }
+}
+
+export class NonRetryableDownloadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NonRetryableDownloadError";
   }
 }
 

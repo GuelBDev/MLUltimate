@@ -26,9 +26,38 @@ import {
 } from "../utils/downloadFormat";
 import type { DownloadItem, DownloadStatus } from "../types/launcher";
 
+const formatDownloadStatusLabel = (status: DownloadStatus) => {
+  switch (status) {
+    case "completed":
+      return "Concluído";
+    case "failed":
+      return "Falhou";
+    case "cancelled":
+      return "Cancelado";
+    case "running":
+      return "Baixando";
+    case "queued":
+    default:
+      return "Na fila";
+  }
+};
+
 const detectDownloadType = (
   item: DownloadItem,
 ): { label: string; tone: "blue" | "green" | "slate" } => {
+  if (item.contentType === "mod") {
+    return { label: "Mod", tone: "blue" };
+  }
+  if (item.contentType === "shader") {
+    return { label: "Shaderpack", tone: "blue" };
+  }
+  if (item.contentType === "resourcepack") {
+    return { label: "Textura", tone: "slate" };
+  }
+  if (item.contentType === "modpack") {
+    return { label: "Modpack", tone: "green" };
+  }
+
   const destLower = item.destination.toLowerCase();
   const labelLower = item.label.toLowerCase();
 
@@ -151,15 +180,7 @@ const DownloadInfoModal = ({
                     : "blue"
             }
           >
-            {item.status === "completed"
-              ? "Concluído"
-              : item.status === "failed"
-                ? "Falhou"
-                : item.status === "cancelled"
-                  ? "Cancelado"
-                  : item.status === "running"
-                    ? "Baixando"
-                    : "Na fila"}
+            {formatDownloadStatusLabel(item.status)}
           </Badge>
           {item.progress > 0 && item.status !== "completed" ? (
             <Badge tone="slate">{Math.round(item.progress)}%</Badge>
@@ -682,7 +703,7 @@ export const DownloadsPage = () => {
                           : "blue"
                   }
                 >
-                  {item.status}
+                  {formatDownloadStatusLabel(item.status)}
                 </Badge>
                 {["queued", "running"].includes(item.status) ? (
                   <Button

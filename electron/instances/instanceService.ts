@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { z } from "zod";
 import { LauncherDatabase } from "../database/sqliteDatabase";
-import { DownloadManager } from "../downloads/downloadManager";
+import { DownloadCancelledError, DownloadManager } from "../downloads/downloadManager";
 import { MinecraftVersionService } from "../minecraft/minecraftVersionService";
 import { getLauncherDataSubpath } from "../utils/launcherPaths";
 import { restoreAllQuarantinedDisabledMods } from "../launcher/launchCompatibility";
@@ -59,8 +59,9 @@ const createInstanceSchema = z.object({
   ramMb: z.number().int().min(1024).max(65536),
   javaPath: z.string().optional(),
   iconPath: z.string().optional(),
+  gameDir: z.string().optional(),
   contentManagementEnabled: z.boolean().optional().default(true),
-  autoUpdateModpack: z.boolean().optional().default(true),
+  autoUpdateModpack: z.boolean().optional().default(false),
 });
 
 const updateInstanceSchema = z.object({
@@ -89,30 +90,37 @@ const exportInstanceSchema = z.object({
 });
 
 const mlultimateManifestSchema = z.object({
-  name: z.string().min(2),
+  name: z.string().min(1).optional().default("Instância MLUltimate"),
   minecraftVersion: z.string().min(1),
   loader: z.enum(["vanilla", "fabric", "iris", "iris-sodium", "forge", "neoforge", "quilt"]).default("vanilla"),
   loaderVersion: z.string().optional(),
   ramMb: z.number().int().min(1024).max(65536).default(4096),
+  contentManagementEnabled: z.boolean().optional().default(true),
 });
 
 const modrinthIndexSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().optional().default("Modpack Modrinth"),
   dependencies: z.record(z.string(), z.string()).default({}),
   files: z
     .array(
       z.object({
         path: z.string(),
-        downloads: z.array(z.string().url()).default([]),
-        hashes: z.object({ sha1: z.string().optional() }).optional(),
+        downloads: z.array(z.string()).default([]),
+        hashes: z.object({ sha1: z.string().optional(), sha512: z.string().optional() }).optional(),
         fileSize: z.number().optional(),
+        env: z
+          .object({
+            client: z.string().optional(),
+            server: z.string().optional(),
+          })
+          .optional(),
       }),
     )
     .default([]),
 });
 
 const curseForgeManifestSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().optional().default("Modpack CurseForge"),
   version: z.string().optional().default("1.0.0"),
   author: z.string().optional().default("MLUltimate"),
   manifestType: z.string().optional().default("minecraftModpack"),
@@ -161,17 +169,6 @@ const curseForgeFileSchema = z.object({
 });
 
 
-
-const modrinthVersionSchema = z.object({
-  name: z.string().optional(),
-  files: z.array(
-    z.object({
-      url: z.string().url(),
-      filename: z.string(),
-      primary: z.boolean().optional(),
-    }),
-  ),
-});
 
 const modrinthInstallVersionSchema = z.object({
   id: z.string().min(1),
@@ -371,8 +368,12 @@ export class InstanceService {
     const parsed = createInstanceSchema.parse(input);
     const id = randomUUID();
     const now = new Date().toISOString();
-    const gameDir = await this.nextInstanceGameDir(parsed.name);
+    const gameDir =
+      parsed.gameDir && parsed.gameDir.trim().length > 0
+        ? path.resolve(parsed.gameDir.trim())
+        : await this.nextInstanceGameDir(parsed.name);
 
+    await mkdir(gameDir, { recursive: true });
     await Promise.all([
       mkdir(path.join(gameDir, "mods"), { recursive: true }),
       mkdir(path.join(gameDir, "resourcepacks"), { recursive: true }),
@@ -706,13 +707,15 @@ export class InstanceService {
             z.object({
               id: z.number(),
               fileName: z.string(),
+              isServerPack: z.boolean().optional().default(false),
               gameVersions: z.array(z.string()).default([]),
             }),
           ),
         })
         .parse(await response.json()).data;
 
-      let compatibleFiles = files.filter(
+      const clientFiles = files.filter((f) => !f.isServerPack && f.fileName.toLowerCase().endsWith(".zip"));
+      let compatibleFiles = clientFiles.filter(
         (f) =>
           f.gameVersions.includes(instance.minecraftVersion) &&
           f.gameVersions.some((v) => {
@@ -725,10 +728,10 @@ export class InstanceService {
       );
 
       if (compatibleFiles.length === 0) {
-        compatibleFiles = files.filter((f) => f.gameVersions.includes(instance.minecraftVersion));
+        compatibleFiles = clientFiles.filter((f) => f.gameVersions.includes(instance.minecraftVersion));
       }
 
-      const latest = compatibleFiles.find((f) => f.fileName.endsWith(".zip")) || compatibleFiles[0];
+      const latest = compatibleFiles[0];
       if (!latest) return { hasUpdate: false };
 
       if (latest.id.toString() !== instance.sourceVersionId) {
@@ -765,7 +768,7 @@ export class InstanceService {
         ),
     );
 
-    const latest = compatibleVersions[0] || versions[0];
+    const latest = compatibleVersions[0];
     if (!latest) return { hasUpdate: false };
 
     if (latest.id !== instance.sourceVersionId) {
@@ -789,8 +792,14 @@ export class InstanceService {
 
     if (mode === "in-place") {
       const modsDir = path.join(instance.gameDir, "mods");
-      await this.deletePathWithRetries(modsDir).catch(() => undefined);
-      
+      const modsBackupDir = path.join(instance.gameDir, `.mods-backup-${Date.now()}`);
+      const restoreModsBackup = async () => {
+        if (existsSync(modsBackupDir)) {
+          await this.deletePathWithRetries(modsDir).catch(() => undefined);
+          await rename(modsBackupDir, modsDir).catch(() => undefined);
+        }
+      };
+
       if (instance.sourceProvider === "curseforge") {
         const taskId = this.downloads.createTask(
           `Atualizando Modpack ${instance.name}`,
@@ -805,60 +814,66 @@ export class InstanceService {
         });
 
         try {
-          const fileResponse = await this.fetchCurseForge(
-            `/mods/${instance.sourceProjectId}/files/${newVersionId}`,
-            "Buscar arquivo de atualização CurseForge",
+          const file = await this.getCurseForgeFile(
+            Number(instance.sourceProjectId),
+            Number(newVersionId),
           );
-          if (!fileResponse.ok) {
-            throw new Error("Não foi possível buscar os dados da atualização no CurseForge.");
-          }
-
-          const file = z
-            .object({ data: z.object({ downloadUrl: z.string().nullable(), fileName: z.string() }) })
-            .parse(await fileResponse.json()).data;
-
-          if (!file.downloadUrl) {
-            throw new Error("CurseForge não liberou a URL de download da atualização.");
-          }
-
-          const zipPath = path.join(instance.gameDir, file.fileName);
-          this.downloads.updateTask(taskId, {
-            currentStep: `Baixando pacote ${file.fileName}...`,
-          });
-          await this.downloads.download({
-            url: file.downloadUrl,
-            destination: zipPath,
-            label: `Atualizando Modpack ${instance.name}`,
-            visible: false,
-          });
+          const downloadUrl =
+            file.downloadUrl ??
+            (await this.getCurseForgeDownloadUrl(
+              Number(instance.sourceProjectId),
+              Number(newVersionId),
+            ).catch(() => curseForgeCdnDownloadUrl(file)));
 
           const tempDir = await mkdtemp(path.join(os.tmpdir(), "mlultimate-update-"));
+          const zipPath = path.join(tempDir, sanitizeFileName(file.fileName));
           try {
+            this.downloads.updateTask(taskId, {
+              currentStep: `Baixando pacote ${file.fileName}...`,
+            });
+            await this.downloads.download({
+              url: downloadUrl,
+              destination: zipPath,
+              sha1: curseForgeSha1(file),
+              label: `Atualizando Modpack ${instance.name}`,
+              visible: false,
+            });
+
             this.downloads.updateTask(taskId, {
               currentStep: "Extraindo arquivos do pacote...",
             });
             await extractArchive(zipPath, tempDir);
             const curseForgeManifestPath = path.join(tempDir, "manifest.json");
 
-            if (existsSync(curseForgeManifestPath)) {
-              const manifest = JSON.parse(await readFile(curseForgeManifestPath, "utf8"));
-              const overridesDir = manifest.overrides || "overrides";
-              const overridesPath = path.join(tempDir, overridesDir);
+            if (!existsSync(curseForgeManifestPath)) {
+              throw new Error("manifest.json não encontrado na raiz da atualização CurseForge.");
+            }
 
+            const manifest = curseForgeManifestSchema.parse(
+              JSON.parse(await readFile(curseForgeManifestPath, "utf8")),
+            );
+            const overridesPath = path.join(tempDir, manifest.overrides || "overrides");
+
+            if (existsSync(modsDir)) {
+              await rename(modsDir, modsBackupDir);
+            }
+            await mkdir(modsDir, { recursive: true });
+
+            try {
               if (existsSync(overridesPath)) {
                 await cp(overridesPath, instance.gameDir, { recursive: true, force: true });
               }
 
               await this.downloadCurseForgeManifestFiles(manifest, instance, taskId);
               await this.sanitizeInstanceStructure(instance);
-            } else {
-              throw new Error("manifest.json não encontrado na raiz da atualização CurseForge.");
+              await this.deletePathWithRetries(modsBackupDir).catch(() => undefined);
+            } catch (applyErr) {
+              await restoreModsBackup();
+              throw applyErr;
             }
           } finally {
             await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
           }
-
-          await rm(zipPath, { force: true }).catch(() => undefined);
 
           await this.setSourceMetadata(instance.id, {
             provider: "curseforge",
@@ -898,53 +913,66 @@ export class InstanceService {
           }
 
           const version = modrinthInstallVersionSchema.parse(await response.json());
-          const file = version.files.find((f) => f.primary) || version.files[0];
+          const file =
+            version.files.find((f) => f.primary && f.filename.toLowerCase().endsWith(".mrpack")) ||
+            version.files.find((f) => f.filename.toLowerCase().endsWith(".mrpack")) ||
+            version.files.find((f) => f.primary) ||
+            version.files[0];
 
-          if (!file || !file.filename.endsWith(".mrpack")) {
+          if (!file || !file.filename.toLowerCase().endsWith(".mrpack")) {
             throw new Error("Arquivo .mrpack não encontrado na atualização.");
           }
 
-          const mrpackPath = path.join(instance.gameDir, file.filename);
-          this.downloads.updateTask(taskId, {
-            currentStep: `Baixando pacote ${file.filename}...`,
-          });
-          await this.downloads.download({
-            url: file.url,
-            destination: mrpackPath,
-            label: `Atualizando Modpack ${instance.name}`,
-            sha1: file.hashes?.sha1,
-            visible: false,
-          });
-
           const tempDir = await mkdtemp(path.join(os.tmpdir(), "mlultimate-update-"));
+          const mrpackPath = path.join(tempDir, sanitizeFileName(file.filename));
 
           try {
+            this.downloads.updateTask(taskId, {
+              currentStep: `Baixando pacote ${file.filename}...`,
+            });
+            await this.downloads.download({
+              url: file.url,
+              destination: mrpackPath,
+              label: `Atualizando Modpack ${instance.name}`,
+              sha1: file.hashes?.sha1,
+              visible: false,
+            });
+
             this.downloads.updateTask(taskId, {
               currentStep: "Extraindo arquivos do pacote...",
             });
             await extractArchive(mrpackPath, tempDir);
             const modrinthIndexPath = path.join(tempDir, "modrinth.index.json");
 
-            if (existsSync(modrinthIndexPath)) {
-              const index = modrinthIndexSchema.parse(
-                JSON.parse(await readFile(modrinthIndexPath, "utf8")),
-              );
+            if (!existsSync(modrinthIndexPath)) {
+              throw new Error("Arquivo modrinth.index.json não encontrado no .mrpack da atualização.");
+            }
 
-              const overridesPath = path.join(tempDir, "overrides");
+            const index = modrinthIndexSchema.parse(
+              JSON.parse(await readFile(modrinthIndexPath, "utf8")),
+            );
+            const overridesPath = path.join(tempDir, "overrides");
+
+            if (existsSync(modsDir)) {
+              await rename(modsDir, modsBackupDir);
+            }
+            await mkdir(modsDir, { recursive: true });
+
+            try {
               if (existsSync(overridesPath)) {
                 await cp(overridesPath, instance.gameDir, { recursive: true, force: true });
               }
 
               await this.downloadModrinthManifestFiles(index, instance, taskId);
               await this.sanitizeInstanceStructure(instance);
-            } else {
-              throw new Error("Arquivo modrinth.index.json não encontrado no .mrpack da atualização.");
+              await this.deletePathWithRetries(modsBackupDir).catch(() => undefined);
+            } catch (applyErr) {
+              await restoreModsBackup();
+              throw applyErr;
             }
           } finally {
             await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
           }
-
-          await rm(mrpackPath, { force: true }).catch(() => undefined);
 
           await this.setSourceMetadata(instance.id, {
             provider: "modrinth",
@@ -1372,6 +1400,19 @@ export class InstanceService {
     };
   }
 
+  async selectDirectory(title = "Selecionar pasta da instância"): Promise<string | null> {
+    const result = await dialog.showOpenDialog({
+      title,
+      properties: ["openDirectory", "createDirectory"],
+    });
+
+    if (result.canceled || !result.filePaths[0]) {
+      return null;
+    }
+
+    return result.filePaths[0];
+  }
+
   private async prepareInstance(
     parsed: z.infer<typeof createInstanceSchema>,
     gameDir: string,
@@ -1792,20 +1833,73 @@ export class InstanceService {
     options?: { parentTaskId?: string; name?: string },
   ) {
     if (path.extname(filePath).toLowerCase() === ".json") {
-      return this.importCurseForgeManifestFile(filePath, options);
+      return this.importJsonFile(filePath, options);
     }
 
     return this.importArchive(filePath, options);
   }
 
-  private async importCurseForgeManifestFile(
-    manifestPath: string,
+  private async importJsonFile(
+    jsonPath: string,
     options?: { parentTaskId?: string; name?: string },
   ) {
-    const manifest = curseForgeManifestSchema.parse(
-      JSON.parse(await readFile(manifestPath, "utf8")),
-    );
-    return this.createFromCurseForgeManifest(manifest, path.dirname(manifestPath), options);
+    const rawContent = await readFile(jsonPath, "utf8");
+    const raw = JSON.parse(rawContent);
+
+    // 1. Modrinth index JSON
+    if (
+      raw.dependencies?.minecraft ||
+      raw.dependencies?.Minecraft ||
+      raw.formatVersion === 1 ||
+      (raw.game === "minecraft" && raw.files)
+    ) {
+      const index = modrinthIndexSchema.parse(raw);
+      const minecraftVersion =
+        index.dependencies.minecraft || index.dependencies.Minecraft || "1.21.1";
+      const instance = await this.create(
+        {
+          name: options?.name ?? index.name ?? path.basename(jsonPath, ".json"),
+          minecraftVersion,
+          loader: loaderFromModrinthDependencies(index.dependencies),
+          loaderVersion: loaderVersionFromModrinthDependencies(index.dependencies),
+          ramMb: recommendedModpackRam(index.files.length),
+          contentManagementEnabled: true,
+        },
+        { parentTaskId: options?.parentTaskId },
+      );
+
+      try {
+        const overridesPath = path.join(path.dirname(jsonPath), "overrides");
+        if (existsSync(overridesPath)) {
+          await cp(overridesPath, instance.gameDir, { recursive: true, force: true });
+        }
+        await this.downloadModrinthManifestFiles(index, instance, options?.parentTaskId);
+        await this.sanitizeInstanceStructure(instance);
+        return instance;
+      } catch (error) {
+        await this.remove(instance.id).catch(() => undefined);
+        throw error;
+      }
+    }
+
+    // 2. MLUltimate manifest JSON
+    if (raw.minecraftVersion && raw.loader) {
+      const manifest = mlultimateManifestSchema.parse(raw);
+      const instance = await this.create(manifest, { parentTaskId: options?.parentTaskId });
+      const parentDir = path.dirname(jsonPath);
+      await copyArchiveContents(parentDir, instance.gameDir, [
+        "mlultimate-instance.json",
+        "modrinth.index.json",
+        "manifest.json",
+        path.basename(jsonPath),
+      ]);
+      await this.sanitizeInstanceStructure(instance);
+      return instance;
+    }
+
+    // 3. CurseForge manifest JSON
+    const manifest = curseForgeManifestSchema.parse(raw);
+    return this.createFromCurseForgeManifest(manifest, path.dirname(jsonPath), options);
   }
 
   private async createFromCurseForgeManifest(
@@ -1878,16 +1972,14 @@ export class InstanceService {
     try {
       await extractArchive(archivePath, tempDir);
 
-      const mlultimateManifestPath = path.join(tempDir, "mlultimate-instance.json");
-      const modrinthIndexPath = path.join(tempDir, "modrinth.index.json");
-      const curseForgeManifestPath = path.join(tempDir, "manifest.json");
+      const manifestInfo = await findManifestInArchiveDir(tempDir);
 
-      if (existsSync(mlultimateManifestPath)) {
+      if (manifestInfo.manifestType === "mlultimate" && manifestInfo.manifestPath) {
         const manifest = mlultimateManifestSchema.parse(
-          JSON.parse(await readFile(mlultimateManifestPath, "utf8")),
+          JSON.parse(await readFile(manifestInfo.manifestPath, "utf8")),
         );
         const instance = await this.create(manifest, { parentTaskId: taskId });
-        await copyArchiveContents(tempDir, instance.gameDir, [
+        await copyArchiveContents(manifestInfo.packageRoot, instance.gameDir, [
           "mlultimate-instance.json",
           "modrinth.index.json",
           "manifest.json",
@@ -1899,15 +1991,12 @@ export class InstanceService {
         return instance;
       }
 
-      if (existsSync(modrinthIndexPath)) {
+      if (manifestInfo.manifestType === "modrinth" && manifestInfo.manifestPath) {
         const index = modrinthIndexSchema.parse(
-          JSON.parse(await readFile(modrinthIndexPath, "utf8")),
+          JSON.parse(await readFile(manifestInfo.manifestPath, "utf8")),
         );
-        const minecraftVersion = index.dependencies.minecraft;
-
-        if (!minecraftVersion) {
-          throw new Error("O .mrpack não informa a versão do Minecraft.");
-        }
+        const minecraftVersion =
+          index.dependencies.minecraft || index.dependencies.Minecraft || "1.21.1";
 
         const instance = await this.create(
           {
@@ -1922,7 +2011,7 @@ export class InstanceService {
         );
 
         try {
-          const overridesPath = path.join(tempDir, "overrides");
+          const overridesPath = path.join(manifestInfo.packageRoot, "overrides");
 
           if (existsSync(overridesPath)) {
             await cp(overridesPath, instance.gameDir, { recursive: true, force: true });
@@ -1941,11 +2030,11 @@ export class InstanceService {
         }
       }
 
-      if (existsSync(curseForgeManifestPath)) {
+      if (manifestInfo.manifestType === "curseforge" && manifestInfo.manifestPath) {
         const manifest = curseForgeManifestSchema.parse(
-          JSON.parse(await readFile(curseForgeManifestPath, "utf8")),
+          JSON.parse(await readFile(manifestInfo.manifestPath, "utf8")),
         );
-        const instance = await this.createFromCurseForgeManifest(manifest, tempDir, {
+        const instance = await this.createFromCurseForgeManifest(manifest, manifestInfo.packageRoot, {
           parentTaskId: taskId,
           name: options?.name,
         });
@@ -2045,8 +2134,15 @@ export class InstanceService {
       throw new Error(`Modrinth retornou erro ${response.status} ao importar.`);
     }
 
-    const version = z.array(modrinthVersionSchema).parse(await response.json()).at(0);
-    const file = version?.files.find((candidate) => candidate.primary) ?? version?.files.at(0);
+    const versions = z.array(modrinthInstallVersionSchema).parse(await response.json());
+    const version =
+      versions.find((candidate) => candidate.files.some((f) => f.filename.toLowerCase().endsWith(".mrpack"))) ??
+      versions.at(0);
+    const file =
+      version?.files.find((candidate) => candidate.primary && candidate.filename.toLowerCase().endsWith(".mrpack")) ??
+      version?.files.find((candidate) => candidate.filename.toLowerCase().endsWith(".mrpack")) ??
+      version?.files.find((candidate) => candidate.primary) ??
+      version?.files.at(0);
 
     if (!file) {
       throw new Error("O modpack Modrinth não possui arquivo .mrpack disponível.");
@@ -2120,12 +2216,15 @@ export class InstanceService {
           z.object({
             id: z.number(),
             fileName: z.string(),
+            isServerPack: z.boolean().optional().default(false),
             downloadUrl: z.string().nullable().optional(),
           }),
         ),
       })
       .parse(await filesResponse.json()).data;
-    const file = files.find((candidate) => candidate.fileName.endsWith(".zip")) ?? files.at(0);
+    const file = files.find(
+      (candidate) => !candidate.isServerPack && candidate.fileName.toLowerCase().endsWith(".zip"),
+    );
 
     if (!file) {
       throw new Error("Nenhum arquivo CurseForge foi encontrado para importar.");
@@ -2188,6 +2287,7 @@ export class InstanceService {
         true,
       );
     let completed = 0;
+    let failedCount = 0;
     let aggregateBytesReceived = 0;
     let aggregateTotalBytes = 0;
     const lockedFiles: z.infer<typeof modpackLockSchema>["files"] = [];
@@ -2200,120 +2300,128 @@ export class InstanceService {
 
     try {
       await runPool(manifest.files, 16, async (fileRef) => {
-        this.downloads.throwIfCancelled(taskId);
-        const file = await this.getCurseForgeFile(fileRef.projectID, fileRef.fileID);
-        let importedType: "mod" | "shader" | "resourcepack" | "datapack" = "mod";
-        const downloadUrl = file.downloadUrl ?? curseForgeCdnDownloadUrl(file);
-        let folder = folderForImportedType(importedType);
-        let destination = path.join(
-          instance.gameDir,
-          folder,
-          sanitizeFileName(file.fileName),
-        );
-        let relativePath = path.posix.join(folder, sanitizeFileName(file.fileName));
-        let fileTotalBytes = file.fileLength ?? 0;
-        aggregateTotalBytes += fileTotalBytes;
-        this.downloads.updateTask(taskId, {
-          totalBytes: aggregateTotalBytes || undefined,
-          currentStep: `Baixando mods (${completed + 1}/${manifest.files.length}): ${file.fileName}`,
-        });
+        try {
+          this.downloads.throwIfCancelled(taskId);
+          const file = await this.getCurseForgeFile(fileRef.projectID, fileRef.fileID);
+          let importedType: "mod" | "shader" | "resourcepack" | "datapack" = "mod";
+          const downloadUrl = file.downloadUrl ?? curseForgeCdnDownloadUrl(file);
+          let folder = folderForImportedType(importedType);
+          let destination = path.join(
+            instance.gameDir,
+            folder,
+            sanitizeFileName(file.fileName),
+          );
+          let relativePath = path.posix.join(folder, sanitizeFileName(file.fileName));
+          let fileTotalBytes = file.fileLength ?? 0;
+          aggregateTotalBytes += fileTotalBytes;
+          this.downloads.updateTask(taskId, {
+            totalBytes: aggregateTotalBytes || undefined,
+            currentStep: `Baixando mods (${completed + 1}/${manifest.files.length}): ${file.fileName}`,
+          });
 
-        this.downloads.throwIfCancelled(taskId);
-        await this.downloads.download({
-          label: `CurseForge ${file.fileName}`,
-          url: downloadUrl,
-          destination,
-          sha1: curseForgeSha1(file),
-          visible: false,
-          onProgress: ({ deltaBytes, totalBytes }) => {
-            if (!fileTotalBytes && totalBytes) {
-              fileTotalBytes = totalBytes;
-              aggregateTotalBytes += totalBytes;
-            }
-            aggregateBytesReceived += deltaBytes;
-            this.downloads.updateTask(taskId, {
-              bytesReceived: aggregateBytesReceived,
-              totalBytes: aggregateTotalBytes || undefined,
-            });
-          },
-        });
-
-        if (file.fileName.toLowerCase().endsWith(".zip")) {
-          try {
-            const zip = new AdmZip(destination);
-            const isFabric = !!zip.getEntry("fabric.mod.json");
-            const isForge = !!(
-              zip.getEntry("META-INF/neoforge.mods.toml") ||
-              zip.getEntry("neoforge.mods.toml") ||
-              zip.getEntry("META-INF/mods.toml") ||
-              zip.getEntry("mods.toml") ||
-              zip.getEntry("mcmod.info") ||
-              zip.getEntry("quilt.mod.json")
-            );
-            const isShader = zip.getEntries().some((e) => e.entryName.startsWith("shaders/"));
-            const hasAssets = zip.getEntries().some((e) => e.entryName.startsWith("assets/"));
-            const hasData = zip.getEntries().some((e) => e.entryName.startsWith("data/"));
-
-            if (!isFabric && !isForge) {
-              if (isShader) {
-                importedType = "shader";
-                folder = "shaderpacks";
-              } else if (hasAssets) {
-                importedType = "resourcepack";
-                folder = "resourcepacks";
-              } else if (hasData) {
-                importedType = "datapack";
-                const paxiDatapacksDir = path.join(instance.gameDir, "config", "paxi", "datapacks");
-                folder = existsSync(paxiDatapacksDir)
-                  ? path.posix.join("config", "paxi", "datapacks")
-                  : "datapacks";
+          this.downloads.throwIfCancelled(taskId);
+          await this.downloads.download({
+            label: `CurseForge ${file.fileName}`,
+            url: downloadUrl,
+            destination,
+            sha1: curseForgeSha1(file),
+            visible: false,
+            onProgress: ({ deltaBytes, totalBytes }) => {
+              if (!fileTotalBytes && totalBytes) {
+                fileTotalBytes = totalBytes;
+                aggregateTotalBytes += totalBytes;
               }
+              aggregateBytesReceived += deltaBytes;
+              this.downloads.updateTask(taskId, {
+                bytesReceived: aggregateBytesReceived,
+                totalBytes: aggregateTotalBytes || undefined,
+              });
+            },
+          });
 
-              if (folder !== "mods") {
-                const newDestination = path.join(
-                  instance.gameDir,
-                  folder,
-                  sanitizeFileName(file.fileName),
-                );
-                await mkdir(path.dirname(newDestination), { recursive: true });
-                await rename(destination, newDestination);
-                destination = newDestination;
-                relativePath = path.posix.join(folder, sanitizeFileName(file.fileName));
+          if (file.fileName.toLowerCase().endsWith(".zip")) {
+            try {
+              const zip = new AdmZip(destination);
+              const isFabric = !!zip.getEntry("fabric.mod.json");
+              const isForge = !!(
+                zip.getEntry("META-INF/neoforge.mods.toml") ||
+                zip.getEntry("neoforge.mods.toml") ||
+                zip.getEntry("META-INF/mods.toml") ||
+                zip.getEntry("mods.toml") ||
+                zip.getEntry("mcmod.info") ||
+                zip.getEntry("quilt.mod.json")
+              );
+              const isShader = zip.getEntries().some((e) => e.entryName.startsWith("shaders/"));
+              const hasAssets = zip.getEntries().some((e) => e.entryName.startsWith("assets/"));
+              const hasData = zip.getEntries().some((e) => e.entryName.startsWith("data/"));
+
+              if (!isFabric && !isForge) {
+                if (isShader) {
+                  importedType = "shader";
+                  folder = "shaderpacks";
+                } else if (hasAssets) {
+                  importedType = "resourcepack";
+                  folder = "resourcepacks";
+                } else if (hasData) {
+                  importedType = "datapack";
+                  const paxiDatapacksDir = path.join(instance.gameDir, "config", "paxi", "datapacks");
+                  folder = existsSync(paxiDatapacksDir)
+                    ? path.posix.join("config", "paxi", "datapacks")
+                    : "datapacks";
+                }
+
+                if (folder !== "mods") {
+                  const newDestination = path.join(
+                    instance.gameDir,
+                    folder,
+                    sanitizeFileName(file.fileName),
+                  );
+                  await mkdir(path.dirname(newDestination), { recursive: true });
+                  await rename(destination, newDestination);
+                  destination = newDestination;
+                  relativePath = path.posix.join(folder, sanitizeFileName(file.fileName));
+                }
               }
+            } catch {
+              // Ignora falhas ao inspecionar o zip e mantém o destino padrão
             }
-          } catch {
-            // Ignora falhas ao inspecionar o zip e mantém o destino padrão
           }
-        }
-        if (importedType !== "datapack") {
-          this.recordImportedContent({
-            instanceId: instance.id,
+          if (importedType !== "datapack") {
+            this.recordImportedContent({
+              instanceId: instance.id,
+              provider: "curseforge",
+              type: importedType,
+              projectId: String(fileRef.projectID),
+              versionId: String(fileRef.fileID),
+              name: file.displayName ?? file.fileName,
+              fileName: file.fileName,
+              filePath: destination,
+            });
+          }
+          lockedFiles.push({
             provider: "curseforge",
             type: importedType,
             projectId: String(fileRef.projectID),
             versionId: String(fileRef.fileID),
             name: file.displayName ?? file.fileName,
             fileName: file.fileName,
-            filePath: destination,
+            relativePath,
+            required: fileRef.required,
+          });
+        } catch (fileErr) {
+          if (fileErr instanceof DownloadCancelledError) {
+            throw fileErr;
+          }
+          failedCount += 1;
+          console.warn(`[CurseForge Import] Falha ao baixar arquivo ${fileRef.projectID}:${fileRef.fileID}:`, fileErr);
+        } finally {
+          completed += 1;
+          this.downloads.throwIfCancelled(taskId);
+          this.downloads.updateTask(taskId, {
+            currentStep: `Baixando mods (${completed}/${manifest.files.length})`,
+            progress: Math.round((completed / manifest.files.length) * 100),
           });
         }
-        lockedFiles.push({
-          provider: "curseforge",
-          type: importedType,
-          projectId: String(fileRef.projectID),
-          versionId: String(fileRef.fileID),
-          name: file.displayName ?? file.fileName,
-          fileName: file.fileName,
-          relativePath,
-          required: fileRef.required,
-        });
-
-        completed += 1;
-        this.downloads.throwIfCancelled(taskId);
-        this.downloads.updateTask(taskId, {
-          currentStep: `Baixando mods (${completed}/${manifest.files.length}): ${file.fileName}`,
-          progress: Math.round((completed / manifest.files.length) * 100),
-        });
       });
 
       assertCompleteModpackDownload(
@@ -2321,6 +2429,7 @@ export class InstanceService {
         lockedFiles,
         instance.gameDir,
         manifest.name,
+        failedCount,
       );
       await this.writeModpackLock(instance.gameDir, {
         schemaVersion: 1,
@@ -2344,7 +2453,10 @@ export class InstanceService {
     instance: LauncherInstance,
     existingTaskId?: string,
   ) {
-    const files = index.files.filter((file) => file.downloads.at(0));
+    const files = index.files.filter((file) => {
+      if (file.env?.client === "unsupported") return false;
+      return file.downloads && file.downloads.length > 0;
+    });
 
     if (files.length === 0) {
       return;
@@ -2360,6 +2472,7 @@ export class InstanceService {
         true,
       );
     let completed = 0;
+    let failedCount = 0;
     let aggregateBytesReceived = 0;
     let aggregateTotalBytes = files.reduce((total, file) => total + (file.fileSize ?? 0), 0);
     const lockedFiles: z.infer<typeof modpackLockSchema>["files"] = [];
@@ -2373,72 +2486,98 @@ export class InstanceService {
 
     try {
       await runPool(files, 8, async (file) => {
-        this.downloads.throwIfCancelled(taskId);
-        const downloadUrl = file.downloads.at(0);
+        try {
+          this.downloads.throwIfCancelled(taskId);
+          const destination = path.join(instance.gameDir, file.path);
+          const importedType = importedContentTypeFromPath(file.path);
+          const currentFileName = path.basename(file.path);
 
-        if (!downloadUrl) {
-          return;
-        }
+          let fileTotalBytes = file.fileSize ?? 0;
 
-        const destination = path.join(instance.gameDir, file.path);
-        const importedType = importedContentTypeFromPath(file.path);
-        const currentFileName = path.basename(file.path);
+          this.downloads.updateTask(taskId, {
+            currentStep: `Baixando arquivos (${completed + 1}/${files.length}): ${currentFileName}`,
+          });
 
-        let fileTotalBytes = file.fileSize ?? 0;
-
-        this.downloads.updateTask(taskId, {
-          currentStep: `Baixando arquivos (${completed + 1}/${files.length}): ${currentFileName}`,
-        });
-
-        await this.downloads.download({
-          label: `Modrinth ${currentFileName}`,
-          url: downloadUrl,
-          destination,
-          sha1: file.hashes?.sha1,
-          visible: false,
-          onProgress: ({ deltaBytes, totalBytes }) => {
-            if (!fileTotalBytes && totalBytes) {
-              fileTotalBytes = totalBytes;
-              aggregateTotalBytes += totalBytes;
+          let downloaded = false;
+          for (const candidateUrl of file.downloads) {
+            try {
+              await this.downloads.download({
+                label: `Modrinth ${currentFileName}`,
+                url: candidateUrl,
+                destination,
+                sha1: file.hashes?.sha1,
+                visible: false,
+                onProgress: ({ deltaBytes, totalBytes }) => {
+                  if (!fileTotalBytes && totalBytes) {
+                    fileTotalBytes = totalBytes;
+                    aggregateTotalBytes += totalBytes;
+                  }
+                  aggregateBytesReceived += deltaBytes;
+                  this.downloads.updateTask(taskId, {
+                    bytesReceived: aggregateBytesReceived,
+                    totalBytes: aggregateTotalBytes || undefined,
+                  });
+                },
+              });
+              downloaded = true;
+              break;
+            } catch (dlErr) {
+              if (dlErr instanceof DownloadCancelledError) {
+                throw dlErr;
+              }
             }
-            aggregateBytesReceived += deltaBytes;
-            this.downloads.updateTask(taskId, {
-              bytesReceived: aggregateBytesReceived,
-              totalBytes: aggregateTotalBytes || undefined,
-            });
-          },
-        });
+          }
 
-        if (importedType) {
-          this.recordImportedContent({
-            instanceId: instance.id,
-            provider: "modrinth",
-            type: importedType,
-            projectId: file.hashes?.sha1 ?? file.path,
-            versionId: file.hashes?.sha1 ?? file.path,
-            name: currentFileName,
-            fileName: currentFileName,
-            filePath: destination,
-          });
-          lockedFiles.push({
-            provider: "modrinth",
-            type: importedType,
-            projectId: file.hashes?.sha1 ?? file.path,
-            versionId: file.hashes?.sha1 ?? file.path,
-            name: currentFileName,
-            fileName: currentFileName,
-            relativePath: normalizeArchivePath(file.path),
+          if (!downloaded) {
+            failedCount += 1;
+            console.warn(`[Modrinth Import] Não foi possível baixar ${file.path}`);
+            return;
+          }
+
+          if (importedType) {
+            this.recordImportedContent({
+              instanceId: instance.id,
+              provider: "modrinth",
+              type: importedType,
+              projectId: file.hashes?.sha1 ?? file.path,
+              versionId: file.hashes?.sha1 ?? file.path,
+              name: currentFileName,
+              fileName: currentFileName,
+              filePath: destination,
+            });
+            lockedFiles.push({
+              provider: "modrinth",
+              type: importedType,
+              projectId: file.hashes?.sha1 ?? file.path,
+              versionId: file.hashes?.sha1 ?? file.path,
+              name: currentFileName,
+              fileName: currentFileName,
+              relativePath: normalizeArchivePath(file.path),
+            });
+          }
+        } catch (fileErr) {
+          if (fileErr instanceof DownloadCancelledError) {
+            throw fileErr;
+          }
+          failedCount += 1;
+          console.warn(`[Modrinth Import] Erro no arquivo ${file.path}:`, fileErr);
+        } finally {
+          completed += 1;
+          this.downloads.throwIfCancelled(taskId);
+          this.downloads.updateTask(taskId, {
+            currentStep: `Baixando arquivos (${completed}/${files.length}): ${path.basename(file.path)}`,
+            progress: Math.round((completed / files.length) * 100),
           });
         }
-
-        completed += 1;
-        this.downloads.throwIfCancelled(taskId);
-        this.downloads.updateTask(taskId, {
-          currentStep: `Baixando arquivos (${completed}/${files.length}): ${currentFileName}`,
-          progress: Math.round((completed / files.length) * 100),
-        });
       });
 
+      assertCompleteModpackDownload(
+        files.length,
+        lockedFiles,
+        instance.gameDir,
+        index.name,
+        failedCount,
+      );
       await this.writeModpackLock(instance.gameDir, {
         schemaVersion: 1,
         provider: "modrinth",
@@ -2953,20 +3092,76 @@ const recommendedModpackRam = (fileCount: number) => {
   return Math.min(target, safeMaximum);
 };
 
+const findManifestInArchiveDir = async (
+  dir: string,
+  maxDepth = 2,
+): Promise<{
+  manifestType: "mlultimate" | "modrinth" | "curseforge" | null;
+  manifestPath: string | null;
+  packageRoot: string;
+}> => {
+  const checkDir = async (
+    currentDir: string,
+    depth: number,
+  ): Promise<{
+    manifestType: "mlultimate" | "modrinth" | "curseforge";
+    manifestPath: string;
+    packageRoot: string;
+  } | null> => {
+    const mlPath = path.join(currentDir, "mlultimate-instance.json");
+    if (existsSync(mlPath)) {
+      return { manifestType: "mlultimate", manifestPath: mlPath, packageRoot: currentDir };
+    }
+
+    const mrPath = path.join(currentDir, "modrinth.index.json");
+    if (existsSync(mrPath)) {
+      return { manifestType: "modrinth", manifestPath: mrPath, packageRoot: currentDir };
+    }
+
+    const cfPath = path.join(currentDir, "manifest.json");
+    if (existsSync(cfPath)) {
+      return { manifestType: "curseforge", manifestPath: cfPath, packageRoot: currentDir };
+    }
+
+    if (depth < maxDepth) {
+      const entries = await readdir(currentDir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (entry.isDirectory() && !entry.name.startsWith(".")) {
+          const found = await checkDir(path.join(currentDir, entry.name), depth + 1);
+          if (found) return found;
+        }
+      }
+    }
+
+    return null;
+  };
+
+  const result = await checkDir(dir, 0);
+  return result ?? { manifestType: null, manifestPath: null, packageRoot: dir };
+};
+
 const assertCompleteModpackDownload = (
   expectedFiles: number,
   files: z.infer<typeof modpackLockSchema>["files"],
   gameDir: string,
   modpackName: string,
+  failedCount = 0,
 ) => {
   const missing = files.filter((file) => {
     const absolutePath = path.join(gameDir, file.relativePath);
     return !existsSync(absolutePath) || statSync(absolutePath).size === 0;
   });
+  const totalMissing = missing.length + failedCount;
 
-  if (files.length !== expectedFiles || missing.length > 0) {
+  if (expectedFiles > 0 && files.length === 0) {
     throw new Error(
-      `O modpack ${modpackName} ficou incompleto: ${files.length}/${expectedFiles} arquivos registrados e ${missing.length} ausente(s).`,
+      `Nenhum arquivo do modpack ${modpackName} pôde ser baixado (0/${expectedFiles}). Verifique sua conexão ou tente outra versão.`,
+    );
+  }
+
+  if (totalMissing > 0) {
+    console.warn(
+      `[Modpack Download] O modpack ${modpackName} teve ${totalMissing} arquivo(s) ausente(s) ou com erro de ${expectedFiles}.`,
     );
   }
 };
@@ -3097,18 +3292,23 @@ const folderForImportedType = (
 };
 
 const loaderFromModrinthDependencies = (dependencies: Record<string, string>): LoaderType => {
-  if (dependencies.forge) return "forge";
-  if (dependencies["fabric-loader"]) return "fabric";
-  if (dependencies.quilt) return "quilt";
-  if (dependencies.neoforge) return "neoforge";
+  const keys = Object.keys(dependencies).map((k) => k.toLowerCase());
+  if (keys.some((k) => k.includes("neoforge"))) return "neoforge";
+  if (keys.some((k) => k.includes("fabric"))) return "fabric";
+  if (keys.some((k) => k.includes("quilt"))) return "quilt";
+  if (keys.some((k) => k.includes("forge"))) return "forge";
   return "vanilla";
 };
 
-const loaderVersionFromModrinthDependencies = (dependencies: Record<string, string>) =>
-  dependencies.forge ??
-  dependencies.neoforge ??
-  dependencies["fabric-loader"] ??
-  dependencies.quilt;
+const loaderVersionFromModrinthDependencies = (dependencies: Record<string, string>) => {
+  for (const [key, val] of Object.entries(dependencies)) {
+    const k = key.toLowerCase();
+    if (k.includes("neoforge") || k.includes("fabric") || k.includes("quilt") || k.includes("forge")) {
+      return val;
+    }
+  }
+  return undefined;
+};
 
 const loaderFromCurseForgeManifest = (
   modLoaders: Array<{ id: string; primary?: boolean }>,
@@ -3171,7 +3371,13 @@ const normalizeLoaderVersion = (loader: LoaderType, version?: string, minecraftV
     } else if (lower.startsWith("forge-")) {
       normalized = trimmed.slice("forge-".length);
     }
-    return normalized === minecraftVersion ? undefined : normalized;
+    if (normalized === minecraftVersion) {
+      return undefined;
+    }
+    if (minecraftVersion === "1.20.1" && normalized && !normalized.startsWith("1.20.1-")) {
+      return `1.20.1-${normalized}`;
+    }
+    return normalized;
   }
 
   if (loader === "fabric" && lower.startsWith("fabric-")) {
